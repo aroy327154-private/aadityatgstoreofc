@@ -96,7 +96,7 @@ export const AdminAuth: React.FC = () => {
 
             <div>
               <label htmlFor="adm-user" className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Username
+                Admin Gmail / Username
               </label>
               <div className="relative">
                 <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -106,7 +106,7 @@ export const AdminAuth: React.FC = () => {
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="Enter username"
+                  placeholder="Enter admin Gmail or username"
                   autoComplete="username"
                   className="w-full min-h-[46px] pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white text-sm focus:border-emerald-600 focus:outline-none"
                 />

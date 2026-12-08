@@ -2927,22 +2927,25 @@ app.post('/api/admin/login', (req, res) => {
   const rawPass = String(password || '');
 
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
-  const envUser = (process.env.ADMIN_USERNAME || 'aroy327154').trim();
+  const envUser = (process.env.ADMIN_USERNAME || 'aroy327154@gmail.com').trim();
   const db = getDb();
 
   let authorizedUser: string | null = null;
   if (envPass) {
-    if (safeStringEqual(cleanUser, envUser) && safeStringEqual(rawPass, envPass)) {
+    if (safeStringEqual(cleanUser.toLowerCase(), envUser.toLowerCase()) && safeStringEqual(rawPass, envPass)) {
       authorizedUser = envUser;
     }
   } else if (db.primaryAdmin) {
-    if (safeStringEqual(cleanUser, db.primaryAdmin.username) && verifyPassword(rawPass, db.primaryAdmin.passwordHash)) {
+    if (
+      safeStringEqual(cleanUser.toLowerCase(), db.primaryAdmin.username.toLowerCase()) &&
+      verifyPassword(rawPass, db.primaryAdmin.passwordHash)
+    ) {
       authorizedUser = db.primaryAdmin.username;
     }
   }
 
   if (!authorizedUser) {
-    const sub = db.admins.find((a) => safeStringEqual(a.username, cleanUser));
+    const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), cleanUser.toLowerCase()));
     if (sub && verifyPassword(rawPass, sub.passwordHash)) {
       authorizedUser = sub.username;
     }

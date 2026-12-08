@@ -377,10 +377,12 @@ const DATA_DIR = path.resolve(
 );
 const DB_FILE = path.join(DATA_DIR, 'store.json');
 
+const LEGACY_DEFAULT_ADMIN_USER = 'aroy327154';
+
 const DEFAULT_PRIMARY_ADMIN = {
-  username: 'aroy327154',
+  username: 'aroy327154@gmail.com',
   passwordHash:
-    'c622b30cf8a24d9864e4ac0a8b5fa7fd:3a32524b73c09c579507ab97721a21c674545d09f6b50d583085d8de7cdf34d9882c855044d2ac14dcb71757ff9e05c0e58056c9acba07f9be499784c033cfa2',
+    '0fdf1a2fa61b0ca9025b394e601b7af1:c2fe0db4163715d1116456b4f69369248f93b911e327ba9f0f3f548311447c0de040bab2f838dea3e6aacfa6d2b2c4ac18f68c880d6250eab201572fac7bf831',
 };
 
 const INITIAL_DB: PersistedDb = {
@@ -630,6 +632,7 @@ function loadDbFromDisk(): PersistedDb {
         parsed.primaryAdmin &&
         typeof parsed.primaryAdmin.username === 'string' &&
         parsed.primaryAdmin.username.trim() &&
+        parsed.primaryAdmin.username.trim().toLowerCase() !== LEGACY_DEFAULT_ADMIN_USER &&
         typeof parsed.primaryAdmin.passwordHash === 'string' &&
         parsed.primaryAdmin.passwordHash.trim()
           ? {
