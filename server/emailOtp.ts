@@ -93,6 +93,8 @@ function recordRateEvent(bucketMap: Map<string, RateBucket>, key: string, now: n
   bucketMap.set(key, { timestamps: recent });
 }
 
+export type EmailOtpDeliveryMethod = 'webhook' | 'brevo' | 'resend' | 'smtp' | 'none';
+
 export interface EffectiveEmailOtpRuntime {
   enabled: boolean;
   configured: boolean;
@@ -104,7 +106,12 @@ export interface EffectiveEmailOtpRuntime {
   senderName: string;
   smtpEmail: string;
   smtpAppPassword: string;
-  credentialSource: 'dedicated' | 'imap' | 'env' | 'none';
+  webhookUrl: string;
+  webhookSecret: string;
+  brevoApiKey: string;
+  resendApiKey: string;
+  deliveryMethod: EmailOtpDeliveryMethod;
+  credentialSource: 'dedicated' | 'imap' | 'env' | 'webhook' | 'brevo' | 'resend' | 'none';
 }
 
 export function resolveEffectiveEmailOtpConfig(
@@ -129,37 +136,49 @@ export function resolveEffectiveEmailOtpConfig(
     process.env.GMAIL_OTP_APP_PASSWORD || process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS || '',
   );
 
+  const webhookUrl = String(cfg.webhookUrl || process.env.GMAIL_OTP_WEBHOOK_URL || '').trim();
+  const webhookSecret = String(cfg.webhookSecret || process.env.GMAIL_OTP_WEBHOOK_SECRET || '').trim();
+  const brevoApiKey = String(cfg.brevoApiKey || process.env.BREVO_API_KEY || '').trim();
+  const resendApiKey = String(cfg.resendApiKey || process.env.RESEND_API_KEY || '').trim();
+
+  const envProvidedAny = Boolean(
+    (envEmail && envPass) ||
+      process.env.GMAIL_OTP_WEBHOOK_URL ||
+      process.env.BREVO_API_KEY ||
+      process.env.RESEND_API_KEY,
+  );
+
   let smtpEmail = '';
   let smtpAppPassword = '';
-  let credentialSource: EffectiveEmailOtpRuntime['credentialSource'] = 'none';
+  let smtpSource: 'dedicated' | 'imap' | 'env' | 'none' = 'none';
 
   if (useImapCredentials) {
     if (imapEmail && imapPass) {
       smtpEmail = imapEmail;
       smtpAppPassword = imapPass;
-      credentialSource = 'imap';
+      smtpSource = 'imap';
     } else if (dedicatedEmail && dedicatedPass) {
       smtpEmail = dedicatedEmail;
       smtpAppPassword = dedicatedPass;
-      credentialSource = 'dedicated';
+      smtpSource = 'dedicated';
     } else if (envEmail && envPass) {
       smtpEmail = envEmail;
       smtpAppPassword = envPass;
-      credentialSource = 'env';
+      smtpSource = 'env';
     }
   } else {
     if (dedicatedEmail && dedicatedPass) {
       smtpEmail = dedicatedEmail;
       smtpAppPassword = dedicatedPass;
-      credentialSource = 'dedicated';
+      smtpSource = 'dedicated';
     } else if (imapEmail && imapPass) {
       smtpEmail = imapEmail;
       smtpAppPassword = imapPass;
-      credentialSource = 'imap';
+      smtpSource = 'imap';
     } else if (envEmail && envPass) {
       smtpEmail = envEmail;
       smtpAppPassword = envPass;
-      credentialSource = 'env';
+      smtpSource = 'env';
     }
   }
 
@@ -168,8 +187,31 @@ export function resolveEffectiveEmailOtpConfig(
     smtpAppPassword = dedicatedPass || imapPass || envPass;
   }
 
-  const configured = Boolean(isValidEmailAddress(smtpEmail) && smtpAppPassword.length >= 8);
-  const enabled = Boolean(cfg.enabled && configured);
+  const hasValidWebhook = Boolean(webhookUrl && /^https:\/\//i.test(webhookUrl));
+  const hasValidBrevo = Boolean(brevoApiKey.length >= 16 && isValidEmailAddress(smtpEmail));
+  const hasValidResend = Boolean(resendApiKey.length >= 10);
+  const hasValidSmtp = Boolean(isValidEmailAddress(smtpEmail) && smtpAppPassword.length >= 8);
+
+  let deliveryMethod: EmailOtpDeliveryMethod = 'none';
+  let credentialSource: EffectiveEmailOtpRuntime['credentialSource'] = 'none';
+
+  if (hasValidWebhook) {
+    deliveryMethod = 'webhook';
+    credentialSource = cfg.webhookUrl ? 'webhook' : 'env';
+  } else if (hasValidBrevo) {
+    deliveryMethod = 'brevo';
+    credentialSource = cfg.brevoApiKey ? 'brevo' : 'env';
+  } else if (hasValidResend) {
+    deliveryMethod = 'resend';
+    credentialSource = cfg.resendApiKey ? 'resend' : 'env';
+  } else if (hasValidSmtp) {
+    deliveryMethod = 'smtp';
+    credentialSource = smtpSource;
+  }
+
+  const configured = deliveryMethod !== 'none';
+  const autoEnabledFromEnv = Boolean(envProvidedAny && !cfg.explicitlyDisabled);
+  const enabled = Boolean((cfg.enabled || autoEnabledFromEnv) && configured);
 
   return {
     enabled,
@@ -182,6 +224,11 @@ export function resolveEffectiveEmailOtpConfig(
     senderName,
     smtpEmail,
     smtpAppPassword,
+    webhookUrl: hasValidWebhook ? webhookUrl : '',
+    webhookSecret,
+    brevoApiKey,
+    resendApiKey,
+    deliveryMethod,
     credentialSource,
   };
 }
@@ -198,10 +245,10 @@ function escapeHtml(raw: string): string {
 function mapSmtpError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err || 'SMTP error');
   if (/Invalid login|535|Username and Password not accepted|BadCredentials/i.test(msg)) {
-    return 'Gmail SMTP rejected the login. Make sure 2-Step Verification is ON and you pasted a 16-digit Google App Password.';
+    return 'Gmail SMTP rejected the login. Make sure 2-Step Verification is ON and you pasted a 16-digit Google App Password (no normal Gmail password).';
   }
-  if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH/i.test(msg)) {
-    return `Could not connect to Gmail SMTP server (${msg}). Check host/port (465 or 587).`;
+  if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|Connection timeout|Greeting never received|socket close/i.test(msg)) {
+    return `Gmail SMTP port (465/587) was blocked or timed out (${msg}). On Railway Trial/Hobby, outbound SMTP ports are blocked — paste a free Google Apps Script HTTPS Gmail Relay URL (or Brevo/Resend HTTPS API Key) in Admin → Settings → Gmail OTP so OTPs send over HTTPS port 443.`;
   }
   return msg;
 }
@@ -222,7 +269,7 @@ function buildOtpMailContent(opts: {
         ? 'Reset your AadityaTg.Store password'
         : opts.purpose === 'verify-email'
           ? 'Verify your Gmail address'
-          : 'Gmail SMTP Test Verification';
+          : 'Gmail OTP Test Verification';
 
   const subtitle =
     opts.purpose === 'register'
@@ -231,7 +278,7 @@ function buildOtpMailContent(opts: {
         ? 'Enter the 6-digit verification code below to reset your account password.'
         : opts.purpose === 'verify-email'
           ? 'Enter the 6-digit verification code below to mark your Gmail as verified.'
-          : 'Your Gmail SMTP OTP delivery is working cleanly! Here is a sample 6-digit verification code:';
+          : 'Your Gmail OTP delivery is working cleanly! Here is a sample 6-digit verification code:';
 
   const subject =
     opts.purpose === 'register'
@@ -240,7 +287,7 @@ function buildOtpMailContent(opts: {
         ? `${opts.otp} is your ${opts.senderName} password reset code`
         : opts.purpose === 'verify-email'
           ? `${opts.otp} — Confirm your Gmail on ${opts.senderName}`
-          : `${opts.senderName} Gmail SMTP Test (${opts.otp})`;
+          : `${opts.senderName} Gmail OTP Test (${opts.otp})`;
 
   const text = [
     `${opts.senderName}`,
@@ -295,6 +342,138 @@ function buildOtpMailContent(opts: {
   return { subject, text, html };
 }
 
+async function sendViaHttpsWebhook(
+  runtime: EffectiveEmailOtpRuntime,
+  toEmail: string,
+  subject: string,
+  text: string,
+  html: string,
+): Promise<void> {
+  const check = validateExternalApiUrl(runtime.webhookUrl);
+  if (!check.ok || check.url.protocol !== 'https:') {
+    throw new Error('HTTPS Gmail Relay URL must be a valid https:// address.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch(check.url.toString(), {
+      method: 'POST',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        to: normalizeEmail(toEmail),
+        subject,
+        text,
+        html,
+        senderName: runtime.senderName,
+        ...(runtime.webhookSecret ? { secret: runtime.webhookSecret } : {}),
+      }),
+    });
+    const rawBody = await res.text().catch(() => '');
+    if (!res.ok) {
+      throw new Error(`HTTPS Gmail Relay returned HTTP ${res.status}: ${rawBody.slice(0, 180) || res.statusText}`);
+    }
+    const trimmed = rawBody.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { ok?: boolean; error?: string };
+        if (parsed.ok === false) {
+          throw new Error(parsed.error || 'HTTPS Gmail Relay rejected the request.');
+        }
+      } catch (parseErr) {
+        if (parseErr instanceof Error && !/JSON/i.test(parseErr.message)) {
+          throw parseErr;
+        }
+      }
+    } else if (/<!doctype html|<html/i.test(trimmed) && /ServiceLogin|accounts\.google\.com|Page Not Found/i.test(trimmed)) {
+      throw new Error(
+        'Google Apps Script Web App requires "Who has access: Anyone" when deploying. Re-deploy as Web App with access set to Anyone.',
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('HTTPS Gmail Relay timed out after 15s. Check your Apps Script deployment URL.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendViaBrevoApi(
+  runtime: EffectiveEmailOtpRuntime,
+  toEmail: string,
+  subject: string,
+  text: string,
+  html: string,
+): Promise<void> {
+  if (!isValidEmailAddress(runtime.smtpEmail)) {
+    throw new Error('Set your verified Brevo Sender Email in the Sender Gmail Address field.');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'api-key': runtime.brevoApiKey,
+      },
+      body: JSON.stringify({
+        sender: { name: runtime.senderName, email: runtime.smtpEmail },
+        to: [{ email: normalizeEmail(toEmail) }],
+        subject,
+        textContent: text,
+        htmlContent: html,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Brevo API error (${res.status}): ${errText.slice(0, 180) || res.statusText}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendViaResendApi(
+  runtime: EffectiveEmailOtpRuntime,
+  toEmail: string,
+  subject: string,
+  text: string,
+  html: string,
+): Promise<void> {
+  const fromAddr = isValidEmailAddress(runtime.smtpEmail) ? runtime.smtpEmail : 'onboarding@resend.dev';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${runtime.resendApiKey}`,
+      },
+      body: JSON.stringify({
+        from: `${runtime.senderName.replace(/[<>"]/g, '')} <${fromAddr}>`,
+        to: [normalizeEmail(toEmail)],
+        subject,
+        text,
+        html,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Resend API error (${res.status}): ${errText.slice(0, 180) || res.statusText}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function sendViaGmailSmtp(
   runtime: EffectiveEmailOtpRuntime,
   toEmail: string,
@@ -302,7 +481,7 @@ async function sendViaGmailSmtp(
   text: string,
   html: string,
 ): Promise<void> {
-  if (!runtime.configured) {
+  if (!isValidEmailAddress(runtime.smtpEmail) || runtime.smtpAppPassword.length < 8) {
     throw new Error('Gmail SMTP is not configured. Save a valid Gmail and 16-char Google App Password first.');
   }
 
@@ -311,18 +490,24 @@ async function sendViaGmailSmtp(
     throw new Error(`Invalid SMTP host: ${hostCheck.error}`);
   }
 
-  const portsToTry = runtime.port === 587 ? [587, 465] : [465, 587];
+  const primaryPort = runtime.port === 587 ? 587 : 465;
+  const secondaryPort = primaryPort === 587 ? 465 : 587;
+  const attempts: Array<{ port: number; family?: 4 }> = [
+    { port: primaryPort, family: 4 },
+    { port: secondaryPort, family: 4 },
+    { port: primaryPort },
+  ];
   let lastError: unknown = null;
 
-  for (let i = 0; i < portsToTry.length; i += 1) {
-    const attemptPort = portsToTry[i];
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { port: attemptPort, family } = attempts[i];
     const isImplicitTls = attemptPort === 465;
     const transporter = nodemailer.createTransport({
       host: runtime.host,
       port: attemptPort,
       secure: isImplicitTls,
       requireTLS: !isImplicitTls,
-      family: 4,
+      ...(family ? { family } : {}),
       auth: {
         user: runtime.smtpEmail,
         pass: runtime.smtpAppPassword,
@@ -332,9 +517,9 @@ async function sendViaGmailSmtp(
         minVersion: 'TLSv1.2',
         servername: runtime.host,
       },
-      connectionTimeout: 12_000,
-      greetingTimeout: 10_000,
-      socketTimeout: 15_000,
+      connectionTimeout: 8_000,
+      greetingTimeout: 8_000,
+      socketTimeout: 12_000,
     } as Parameters<typeof nodemailer.createTransport>[0]);
 
     try {
@@ -355,7 +540,7 @@ async function sendViaGmailSmtp(
       lastError = err;
       const errMsg = err instanceof Error ? err.message : String(err || '');
       const isAuthFailure = /Invalid login|535|Username and Password not accepted|BadCredentials/i.test(errMsg);
-      if (isAuthFailure || i === portsToTry.length - 1) {
+      if (isAuthFailure || i === attempts.length - 1) {
         throw new Error(mapSmtpError(err));
       }
     } finally {
@@ -364,6 +549,52 @@ async function sendViaGmailSmtp(
   }
 
   throw new Error(mapSmtpError(lastError));
+}
+
+async function deliverOtpEmail(
+  runtime: EffectiveEmailOtpRuntime,
+  toEmail: string,
+  subject: string,
+  text: string,
+  html: string,
+): Promise<string> {
+  if (!runtime.configured) {
+    throw new Error(
+      'Gmail OTP delivery is not configured yet. Set a Gmail + App Password or HTTPS Gmail Relay URL in Admin → Settings.',
+    );
+  }
+
+  const hasSmtp = Boolean(isValidEmailAddress(runtime.smtpEmail) && runtime.smtpAppPassword.length >= 8);
+
+  if (runtime.webhookUrl) {
+    try {
+      await sendViaHttpsWebhook(runtime, toEmail, subject, text, html);
+      return 'HTTPS Gmail Relay';
+    } catch (err) {
+      if (!hasSmtp) throw err;
+    }
+  }
+
+  if (runtime.brevoApiKey && isValidEmailAddress(runtime.smtpEmail)) {
+    try {
+      await sendViaBrevoApi(runtime, toEmail, subject, text, html);
+      return 'Brevo HTTPS API';
+    } catch (err) {
+      if (!hasSmtp) throw err;
+    }
+  }
+
+  if (runtime.resendApiKey) {
+    try {
+      await sendViaResendApi(runtime, toEmail, subject, text, html);
+      return 'Resend HTTPS API';
+    } catch (err) {
+      if (!hasSmtp) throw err;
+    }
+  }
+
+  await sendViaGmailSmtp(runtime, toEmail, subject, text, html);
+  return `Gmail SMTP (${runtime.smtpEmail})`;
 }
 
 export async function issueAndSendEmailOtp(opts: {
@@ -428,7 +659,7 @@ export async function issueAndSendEmailOtp(opts: {
   });
 
   try {
-    await sendViaGmailSmtp(opts.runtime, cleanEmail, mail.subject, mail.text, mail.html);
+    await deliverOtpEmail(opts.runtime, cleanEmail, mail.subject, mail.text, mail.html);
   } catch (err) {
     return {
       ok: false,
@@ -518,12 +749,12 @@ export async function sendTestGmailOtpEmail(
   });
 
   try {
-    await sendViaGmailSmtp(runtime, to, mail.subject, mail.text, mail.html);
-    return { ok: true, detail: `Test OTP email sent to ${to} via ${runtime.smtpEmail}!` };
+    const via = await deliverOtpEmail(runtime, to, mail.subject, mail.text, mail.html);
+    return { ok: true, detail: `Test OTP email sent to ${to} via ${via}!` };
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'SMTP test failed',
+      error: err instanceof Error ? err.message : 'Email OTP test failed',
     };
   }
 }

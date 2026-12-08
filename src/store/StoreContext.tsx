@@ -113,6 +113,11 @@ interface StoreContextValue {
     email: string,
     purpose: 'register' | 'reset',
   ) => Promise<{ ok: boolean; error?: string; resendAfterSec?: number; expiresInSec?: number }>;
+  verifyAuthOtp: (
+    email: string,
+    purpose: 'register' | 'reset',
+    otp: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
   registerUser: (
     name: string,
     email: string,
@@ -315,6 +320,13 @@ interface StoreContextValue {
     smtpEmail?: string;
     smtpAppPassword?: string;
     clearAppPassword?: boolean;
+    webhookUrl?: string;
+    webhookSecret?: string;
+    clearWebhookSecret?: boolean;
+    brevoApiKey?: string;
+    clearBrevoApiKey?: boolean;
+    resendApiKey?: string;
+    clearResendApiKey?: boolean;
     requireOnRegister?: boolean;
     allowForgotPassword?: boolean;
   }) => Promise<boolean>;
@@ -325,6 +337,10 @@ interface StoreContextValue {
     senderName?: string;
     smtpEmail?: string;
     smtpAppPassword?: string;
+    webhookUrl?: string;
+    webhookSecret?: string;
+    brevoApiKey?: string;
+    resendApiKey?: string;
     testToEmail?: string;
   }) => Promise<boolean>;
   saveGithubBackupSettings: (patch: {
@@ -364,8 +380,7 @@ async function apiRequest<T>(
 function getInitialModeFromUrl(): AppMode {
   if (typeof window === 'undefined') return 'store';
   const path = window.location.pathname.toLowerCase();
-  const hash = window.location.hash.toLowerCase();
-  if (path === '/admin' || path.startsWith('/admin/') || hash === '#admin') {
+  if (path === '/ats-admin' || path.startsWith('/ats-admin/')) {
     return 'admin';
   }
   return 'store';
@@ -407,7 +422,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const setMode = useCallback((nextMode: AppMode) => {
     setModeState(nextMode);
     if (typeof window !== 'undefined') {
-      const targetPath = nextMode === 'admin' ? '/admin' : '/';
+      const targetPath = nextMode === 'admin' ? '/ATS-ADMIN' : '/';
       if (window.location.pathname !== targetPath) {
         window.history.replaceState(null, '', targetPath);
       }
@@ -1006,6 +1021,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     },
     [showToast],
+  );
+
+  const verifyAuthOtp = useCallback(
+    async (email: string, purpose: 'register' | 'reset', otp: string) => {
+      const res = await apiRequest<{ ok: boolean }>('/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({ email, purpose, otp }),
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.data.error || 'Invalid or expired OTP code',
+        };
+      }
+      return { ok: true };
+    },
+    [],
   );
 
   const registerUser = useCallback(
@@ -2595,6 +2627,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       smtpEmail?: string;
       smtpAppPassword?: string;
       clearAppPassword?: boolean;
+      webhookUrl?: string;
+      webhookSecret?: string;
+      clearWebhookSecret?: boolean;
+      brevoApiKey?: string;
+      clearBrevoApiKey?: boolean;
+      resendApiKey?: string;
+      clearResendApiKey?: boolean;
       requireOnRegister?: boolean;
       allowForgotPassword?: boolean;
     }): Promise<boolean> => {
@@ -2629,6 +2668,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       senderName?: string;
       smtpEmail?: string;
       smtpAppPassword?: string;
+      webhookUrl?: string;
+      webhookSecret?: string;
+      brevoApiKey?: string;
+      resendApiKey?: string;
       testToEmail?: string;
     }): Promise<boolean> => {
       if (!adminToken) return false;
@@ -2804,6 +2847,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     closeConfirm,
     loginUser,
     sendAuthOtp,
+    verifyAuthOtp,
     registerUser,
     resetPasswordWithOtp,
     loginWithGoogle,

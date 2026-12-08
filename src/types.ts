@@ -386,7 +386,8 @@ export interface AdminEmailOtpConfig {
   enabled: boolean;
   configured: boolean;
   effectiveActive: boolean;
-  credentialSource: 'dedicated' | 'imap' | 'env' | 'none';
+  credentialSource: 'dedicated' | 'imap' | 'env' | 'webhook' | 'brevo' | 'resend' | 'none';
+  deliveryMethod?: 'webhook' | 'brevo' | 'resend' | 'smtp' | 'none';
   useImapCredentials: boolean;
   smtpHost: string;
   smtpPort: number;
@@ -396,6 +397,13 @@ export interface AdminEmailOtpConfig {
   passConfigured: boolean;
   dedicatedPassConfigured: boolean;
   passMask: string;
+  webhookUrl?: string;
+  webhookConfigured?: boolean;
+  webhookSecretConfigured?: boolean;
+  brevoConfigured?: boolean;
+  brevoMask?: string;
+  resendConfigured?: boolean;
+  resendMask?: string;
   requireOnRegister: boolean;
   allowForgotPassword: boolean;
 }

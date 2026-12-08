@@ -2807,7 +2807,7 @@ export const AdminSettingsView: React.FC = () => {
   const [googleAppId, setGoogleAppId] = useState(adminData?.googleAuth?.appId || '');
   const [savingGoogle, setSavingGoogle] = useState(false);
 
-  // Gmail OTP Verification (SMTP) state
+  // Gmail OTP Verification (HTTPS Relay + SMTP) state
   const [otpEnabled, setOtpEnabled] = useState(Boolean(adminData?.emailOtp?.enabled));
   const [otpUseImap, setOtpUseImap] = useState(Boolean(adminData?.emailOtp?.useImapCredentials));
   const [otpHost, setOtpHost] = useState(adminData?.emailOtp?.smtpHost || 'smtp.gmail.com');
@@ -2815,6 +2815,12 @@ export const AdminSettingsView: React.FC = () => {
   const [otpSenderName, setOtpSenderName] = useState(adminData?.emailOtp?.senderName || 'AadityaTg.Store');
   const [otpEmail, setOtpEmail] = useState(adminData?.emailOtp?.smtpEmail || '');
   const [otpAppPassword, setOtpAppPassword] = useState('');
+  const [otpWebhookUrl, setOtpWebhookUrl] = useState(adminData?.emailOtp?.webhookUrl || '');
+  const [otpWebhookSecret, setOtpWebhookSecret] = useState('');
+  const [otpBrevoKey, setOtpBrevoKey] = useState('');
+  const [otpResendKey, setOtpResendKey] = useState('');
+  const [showAppsScriptHelp, setShowAppsScriptHelp] = useState(false);
+  const [copiedAppsScript, setCopiedAppsScript] = useState(false);
   const [otpRequireRegister, setOtpRequireRegister] = useState(
     adminData?.emailOtp ? adminData.emailOtp.requireOnRegister !== false : true,
   );
@@ -2872,6 +2878,7 @@ export const AdminSettingsView: React.FC = () => {
     setOtpPort(String(adminData.emailOtp.smtpPort || 465));
     setOtpSenderName(adminData.emailOtp.senderName || 'AadityaTg.Store');
     setOtpEmail(adminData.emailOtp.smtpEmail || '');
+    setOtpWebhookUrl(adminData.emailOtp.webhookUrl || '');
     setOtpRequireRegister(adminData.emailOtp.requireOnRegister !== false);
     setOtpAllowReset(adminData.emailOtp.allowForgotPassword !== false);
   }, [adminData?.emailOtp]);
@@ -2917,14 +2924,38 @@ export const AdminSettingsView: React.FC = () => {
     }
   };
 
+  const APPS_SCRIPT_SNIPPET = `function doPost(e) {
+  var data = JSON.parse(e.postData.contents || '{}');
+  if (!data.to || !data.subject) {
+    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'Missing fields' })).setMimeType(ContentService.MimeType.JSON);
+  }
+  GmailApp.sendEmail(data.to, data.subject, data.text || '', {
+    name: data.senderName || 'AadityaTg.Store',
+    htmlBody: data.html || data.text || ''
+  });
+  return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+}`;
+
+  const handleCopyAppsScript = async () => {
+    try {
+      await navigator.clipboard.writeText(APPS_SCRIPT_SNIPPET);
+      setCopiedAppsScript(true);
+      setTimeout(() => setCopiedAppsScript(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const handleSaveEmailOtp = async (overrideEnabled?: boolean) => {
     const hasNewCreds =
       Boolean(otpEmail.trim() && otpAppPassword.trim()) ||
+      Boolean(otpWebhookUrl.trim()) ||
+      Boolean(otpBrevoKey.trim()) ||
+      Boolean(otpResendKey.trim()) ||
       Boolean(otpUseImap && adminData?.imap?.email && adminData?.imap?.passConfigured);
     const shouldAutoEnable =
       typeof overrideEnabled !== 'boolean' &&
       !otpEnabled &&
-      !adminData?.emailOtp?.configured &&
       hasNewCreds;
     const nextEnabled =
       typeof overrideEnabled === 'boolean'
@@ -2943,10 +2974,19 @@ export const AdminSettingsView: React.FC = () => {
         senderName: otpSenderName.trim() || 'AadityaTg.Store',
         smtpEmail: otpEmail.trim(),
         ...(otpAppPassword.trim() ? { smtpAppPassword: otpAppPassword.trim() } : {}),
+        webhookUrl: otpWebhookUrl.trim(),
+        ...(otpWebhookSecret.trim() ? { webhookSecret: otpWebhookSecret.trim() } : {}),
+        ...(otpBrevoKey.trim() ? { brevoApiKey: otpBrevoKey.trim() } : {}),
+        ...(otpResendKey.trim() ? { resendApiKey: otpResendKey.trim() } : {}),
         requireOnRegister: otpRequireRegister,
         allowForgotPassword: otpAllowReset,
       });
-      if (ok) setOtpAppPassword('');
+      if (ok) {
+        setOtpAppPassword('');
+        setOtpWebhookSecret('');
+        setOtpBrevoKey('');
+        setOtpResendKey('');
+      }
     } finally {
       setSavingOtp(false);
     }
@@ -2962,6 +3002,10 @@ export const AdminSettingsView: React.FC = () => {
         senderName: otpSenderName.trim() || 'AadityaTg.Store',
         smtpEmail: otpEmail.trim() || undefined,
         smtpAppPassword: otpAppPassword.trim() || undefined,
+        webhookUrl: otpWebhookUrl.trim() || undefined,
+        webhookSecret: otpWebhookSecret.trim() || undefined,
+        brevoApiKey: otpBrevoKey.trim() || undefined,
+        resendApiKey: otpResendKey.trim() || undefined,
         testToEmail: otpTestTo.trim() || undefined,
       });
     } finally {
@@ -3342,20 +3386,32 @@ export const AdminSettingsView: React.FC = () => {
                 <>
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>
-                    Gmail OTP is ACTIVE using{' '}
-                    <span className="font-mono font-semibold">{adminData.emailOtp.effectiveEmail}</span>
-                    {' '}({adminData.emailOtp.credentialSource === 'imap'
-                      ? 'Reusing FamPay IMAP Gmail'
-                      : adminData.emailOtp.credentialSource === 'env'
-                        ? 'Environment Config'
-                        : 'Dedicated Gmail SMTP'}).
+                    Gmail OTP is ACTIVE via{' '}
+                    <span className="font-semibold">
+                      {adminData.emailOtp.deliveryMethod === 'webhook'
+                        ? 'Google Apps Script HTTPS Relay (Port 443 · Railway-safe)'
+                        : adminData.emailOtp.deliveryMethod === 'brevo'
+                          ? 'Brevo HTTPS API (Port 443 · Railway-safe)'
+                          : adminData.emailOtp.deliveryMethod === 'resend'
+                            ? 'Resend HTTPS API (Port 443 · Railway-safe)'
+                            : adminData.emailOtp.credentialSource === 'imap'
+                              ? 'FamPay IMAP Gmail SMTP'
+                              : adminData.emailOtp.credentialSource === 'env'
+                                ? 'Environment Gmail SMTP'
+                                : 'Dedicated Gmail SMTP'}
+                    </span>
+                    {adminData.emailOtp.effectiveEmail && (
+                      <>
+                        {' '}· <span className="font-mono font-semibold">{adminData.emailOtp.effectiveEmail}</span>
+                      </>
+                    )}
                   </span>
                 </>
               ) : otpEnabled ? (
                 <>
                   <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
                   <span>
-                    Gmail OTP is ON, but Gmail address / 16-char Google App Password is not configured yet.
+                    Gmail OTP is ON, but no HTTPS Gmail Relay URL, Brevo/Resend API Key, or Gmail + App Password is saved yet.
                   </span>
                 </>
               ) : (
@@ -3364,6 +3420,100 @@ export const AdminSettingsView: React.FC = () => {
                   <span>Gmail OTP verification is OFF — users can sign up without email OTP.</span>
                 </>
               )}
+            </div>
+          </div>
+
+          {/* Railway-Safe Free HTTPS Gmail Relay (Port 443 — Never Blocked!) */}
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-emerald-950">
+                  HTTPS Gmail Relay (Recommended for Railway Trial / Hobby)
+                </div>
+                <div className="text-[11px] text-emerald-800/90 mt-0.5">
+                  Railway Trial/Hobby blocks outbound SMTP ports (465/587). Use a free Google Apps Script Web App URL (or Brevo/Resend API Key) to send OTPs over HTTPS port 443.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAppsScriptHelp((v) => !v)}
+                className="px-2.5 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-900 text-[11px] font-semibold hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                {showAppsScriptHelp ? 'Hide 60s Setup' : 'Free 60s Gmail Setup'}
+              </button>
+            </div>
+
+            {showAppsScriptHelp && (
+              <div className="rounded-xl bg-slate-950 text-slate-100 p-3 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-emerald-300">
+                    1. Open script.google.com → New Project → Paste code → Deploy → Web App → Who has access: Anyone → Paste URL below:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAppsScript()}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    {copiedAppsScript ? 'Copied!' : 'Copy Code'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto font-mono text-[10.5px] leading-relaxed text-emerald-100/90 bg-black/40 rounded-lg p-2.5">
+                  {APPS_SCRIPT_SNIPPET}
+                </pre>
+              </div>
+            )}
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <label className="text-xs text-slate-700 font-medium">
+                  Google Apps Script HTTPS Relay URL{' '}
+                  {adminData.emailOtp?.webhookConfigured && (
+                    <span className="text-emerald-700 font-semibold">(Active)</span>
+                  )}
+                </label>
+                <input
+                  type="url"
+                  value={otpWebhookUrl}
+                  onChange={(e) => setOtpWebhookUrl(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/AKfycb.../exec"
+                  className="mt-1 w-full min-h-[40px] px-3 py-2 rounded-xl border border-emerald-200 bg-white text-xs font-mono focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-slate-600">
+                  Brevo HTTPS API Key (Optional · 300 free/day){' '}
+                  {adminData.emailOtp?.brevoConfigured && (
+                    <span className="text-emerald-700 font-semibold">
+                      (Saved: {adminData.emailOtp.brevoMask})
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={otpBrevoKey}
+                  onChange={(e) => setOtpBrevoKey(e.target.value)}
+                  placeholder={adminData.emailOtp?.brevoConfigured ? 'Leave blank to keep saved key' : 'xkeysib-...'}
+                  className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-slate-600">
+                  Resend HTTPS API Key (Optional){' '}
+                  {adminData.emailOtp?.resendConfigured && (
+                    <span className="text-emerald-700 font-semibold">
+                      (Saved: {adminData.emailOtp.resendMask})
+                    </span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={otpResendKey}
+                  onChange={(e) => setOtpResendKey(e.target.value)}
+                  placeholder={adminData.emailOtp?.resendConfigured ? 'Leave blank to keep saved key' : 're_...'}
+                  className="mt-1 w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
             </div>
           </div>
 

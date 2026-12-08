@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import { Clock, ExternalLink, RefreshCw, Send, Shield, Wrench } from 'lucide-react';
+import { Clock, ExternalLink, RefreshCw, Send, Wrench } from 'lucide-react';
 import { useStore } from '../../store/StoreContext';
 import { LiveAmbientBackdrop } from './LiveAmbientBackdrop';
 import { SnowfallOverlay } from './SnowfallOverlay';
 
 export const MaintenanceView: React.FC = () => {
-  const { maintenance, refreshMaintenance, setMode } = useStore();
+  const { maintenance, refreshMaintenance } = useStore();
   const [checking, setChecking] = useState(false);
 
   const handleCheck = async () => {
@@ -29,15 +29,6 @@ export const MaintenanceView: React.FC = () => {
             AadityaTg<span className="text-emerald-300">.Store</span>
           </span>
         </div>
-
-        <button
-          type="button"
-          onClick={() => setMode('admin')}
-          className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/15 text-xs font-semibold text-emerald-100 transition-all cursor-pointer"
-        >
-          <Shield className="w-3.5 h-3.5 text-emerald-300" />
-          Admin Login
-        </button>
       </header>
 
       <main className="relative z-10 flex-1 flex items-center justify-center px-5 py-10">

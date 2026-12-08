@@ -239,12 +239,17 @@ export interface ServerGoogleAuthSettings {
 
 export interface ServerEmailOtpSettings {
   enabled: boolean;
+  explicitlyDisabled?: boolean;
   useImapCredentials: boolean;
   smtpHost: string;
   smtpPort: number;
   senderName: string;
   smtpEmail: string;
   smtpAppPassword: string;
+  webhookUrl?: string;
+  webhookSecret?: string;
+  brevoApiKey?: string;
+  resendApiKey?: string;
   requireOnRegister: boolean;
   allowForgotPassword: boolean;
 }
@@ -507,13 +512,23 @@ const INITIAL_DB: PersistedDb = {
   },
   googleAuth: DEFAULT_GOOGLE_AUTH,
   emailOtp: {
-    enabled: Boolean(process.env.GMAIL_OTP_USER && process.env.GMAIL_OTP_APP_PASSWORD),
+    enabled: Boolean(
+      (process.env.GMAIL_OTP_USER && process.env.GMAIL_OTP_APP_PASSWORD) ||
+        process.env.GMAIL_OTP_WEBHOOK_URL ||
+        process.env.BREVO_API_KEY ||
+        process.env.RESEND_API_KEY,
+    ),
+    explicitlyDisabled: false,
     useImapCredentials: false,
     smtpHost: 'smtp.gmail.com',
     smtpPort: 465,
     senderName: 'AadityaTg.Store',
     smtpEmail: '',
     smtpAppPassword: '',
+    webhookUrl: '',
+    webhookSecret: '',
+    brevoApiKey: '',
+    resendApiKey: '',
     requireOnRegister: true,
     allowForgotPassword: true,
   },
@@ -1083,10 +1098,11 @@ export function getAdminPayload() {
       const cfg = db.emailOtp || INITIAL_DB.emailOtp;
       const rt = resolveEffectiveEmailOtpConfig(cfg, db.imap);
       return {
-        enabled: Boolean(cfg.enabled),
+        enabled: rt.enabled || Boolean(cfg.enabled),
         configured: rt.configured,
         effectiveActive: rt.enabled,
         credentialSource: rt.credentialSource,
+        deliveryMethod: rt.deliveryMethod,
         useImapCredentials: Boolean(cfg.useImapCredentials),
         smtpHost: rt.host,
         smtpPort: rt.port,
@@ -1096,6 +1112,13 @@ export function getAdminPayload() {
         passConfigured: Boolean(cfg.smtpAppPassword || rt.smtpAppPassword),
         dedicatedPassConfigured: Boolean(cfg.smtpAppPassword),
         passMask: maskSecret(cfg.smtpAppPassword || rt.smtpAppPassword),
+        webhookUrl: cfg.webhookUrl || '',
+        webhookConfigured: Boolean(rt.webhookUrl),
+        webhookSecretConfigured: Boolean(cfg.webhookSecret || rt.webhookSecret),
+        brevoConfigured: Boolean(cfg.brevoApiKey || rt.brevoApiKey),
+        brevoMask: maskSecret(cfg.brevoApiKey || rt.brevoApiKey),
+        resendConfigured: Boolean(cfg.resendApiKey || rt.resendApiKey),
+        resendMask: maskSecret(cfg.resendApiKey || rt.resendApiKey),
         requireOnRegister: cfg.requireOnRegister !== false,
         allowForgotPassword: cfg.allowForgotPassword !== false,
       };
@@ -1314,6 +1337,18 @@ export function restoreDbFromBackup(
           typeof rawEmailOtp.smtpAppPassword === 'string' && rawEmailOtp.smtpAppPassword.trim()
             ? rawEmailOtp.smtpAppPassword.trim()
             : db.emailOtp.smtpAppPassword,
+        webhookSecret:
+          typeof rawEmailOtp.webhookSecret === 'string' && rawEmailOtp.webhookSecret.trim()
+            ? rawEmailOtp.webhookSecret.trim()
+            : db.emailOtp.webhookSecret || '',
+        brevoApiKey:
+          typeof rawEmailOtp.brevoApiKey === 'string' && rawEmailOtp.brevoApiKey.trim()
+            ? rawEmailOtp.brevoApiKey.trim()
+            : db.emailOtp.brevoApiKey || '',
+        resendApiKey:
+          typeof rawEmailOtp.resendApiKey === 'string' && rawEmailOtp.resendApiKey.trim()
+            ? rawEmailOtp.resendApiKey.trim()
+            : db.emailOtp.resendApiKey || '',
       },
       settings: { ...defaults.settings, ...rawSettings },
       resellerApi: {

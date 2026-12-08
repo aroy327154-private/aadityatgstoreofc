@@ -142,6 +142,11 @@ function getFirebaseAdminVerifier() {
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
 
+// Fast zero-dependency health endpoint for Railway / Cloud Run probes
+app.get('/health', (_req, res) => {
+  res.status(200).json({ ok: true, status: 'ready' });
+});
+
 // ============================================================
 // AUTH, SECURE COOKIE & CSRF HELPERS
 // ============================================================
@@ -470,6 +475,35 @@ app.post('/api/auth/otp/send', async (req, res) => {
     expiresInSec: result.expiresInSec,
     resendAfterSec: result.resendAfterSec,
   });
+});
+
+app.post('/api/auth/otp/verify', (req, res) => {
+  const { email, purpose, otp } = (req.body || {}) as {
+    email?: string;
+    purpose?: EmailOtpPurpose;
+    otp?: string;
+  };
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const safePurpose: EmailOtpPurpose | null =
+    purpose === 'register' || purpose === 'reset' ? purpose : null;
+
+  if (!safePurpose) {
+    return res.status(400).json({ error: 'Invalid OTP purpose' });
+  }
+  if (!isValidEmailAddress(cleanEmail)) {
+    return res.status(400).json({ error: 'Valid Gmail / email address is required' });
+  }
+
+  const check = verifyEmailOtpChallenge({
+    email: cleanEmail,
+    purpose: safePurpose,
+    otp: String(otp || ''),
+    consume: false,
+  });
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error });
+  }
+  return res.json({ ok: true });
 });
 
 app.post('/api/auth/register', (req, res) => {
@@ -4405,6 +4439,7 @@ app.put('/api/admin/email-otp', (req, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   if (typeof body.enabled === 'boolean') {
     db.emailOtp.enabled = body.enabled;
+    db.emailOtp.explicitlyDisabled = body.enabled === false;
   }
   if (typeof body.useImapCredentials === 'boolean') {
     db.emailOtp.useImapCredentials = body.useImapCredentials;
@@ -4434,6 +4469,33 @@ app.put('/api/admin/email-otp', (req, res) => {
   } else if (typeof body.smtpAppPassword === 'string' && body.smtpAppPassword.trim()) {
     db.emailOtp.smtpAppPassword = body.smtpAppPassword.replace(/[\s-]+/g, '').trim().slice(0, 120);
   }
+  if (typeof body.webhookUrl === 'string') {
+    const cleanHook = body.webhookUrl.trim();
+    if (cleanHook) {
+      const hookCheck = validateExternalApiUrl(cleanHook);
+      if (!hookCheck.ok || hookCheck.url.protocol !== 'https:') {
+        return res.status(400).json({ error: 'HTTPS Gmail Relay URL must be a valid https:// URL' });
+      }
+      db.emailOtp.webhookUrl = cleanHook.slice(0, 500);
+    } else {
+      db.emailOtp.webhookUrl = '';
+    }
+  }
+  if (body.clearWebhookSecret === true) {
+    db.emailOtp.webhookSecret = '';
+  } else if (typeof body.webhookSecret === 'string' && body.webhookSecret.trim()) {
+    db.emailOtp.webhookSecret = body.webhookSecret.trim().slice(0, 160);
+  }
+  if (body.clearBrevoApiKey === true) {
+    db.emailOtp.brevoApiKey = '';
+  } else if (typeof body.brevoApiKey === 'string' && body.brevoApiKey.trim()) {
+    db.emailOtp.brevoApiKey = body.brevoApiKey.trim().slice(0, 200);
+  }
+  if (body.clearResendApiKey === true) {
+    db.emailOtp.resendApiKey = '';
+  } else if (typeof body.resendApiKey === 'string' && body.resendApiKey.trim()) {
+    db.emailOtp.resendApiKey = body.resendApiKey.trim().slice(0, 200);
+  }
   if (typeof body.requireOnRegister === 'boolean') {
     db.emailOtp.requireOnRegister = body.requireOnRegister;
   }
@@ -4462,6 +4524,10 @@ app.post('/api/admin/email-otp/test', async (req, res) => {
     senderName?: string;
     smtpEmail?: string;
     smtpAppPassword?: string;
+    webhookUrl?: string;
+    webhookSecret?: string;
+    brevoApiKey?: string;
+    resendApiKey?: string;
     testToEmail?: string;
   };
 
@@ -4475,15 +4541,21 @@ app.post('/api/admin/email-otp/test', async (req, res) => {
     ...(body.senderName?.trim() ? { senderName: body.senderName.trim().slice(0, 60) } : {}),
     ...(body.smtpEmail?.trim() ? { smtpEmail: body.smtpEmail.trim().toLowerCase() } : {}),
     ...(body.smtpAppPassword?.trim()
-      ? { smtpAppPassword: body.smtpAppPassword.replace(/\s+/g, '').trim() }
+      ? { smtpAppPassword: body.smtpAppPassword.replace(/[\s-]+/g, '').trim() }
       : {}),
+    ...(typeof body.webhookUrl === 'string' && body.webhookUrl.trim()
+      ? { webhookUrl: body.webhookUrl.trim() }
+      : {}),
+    ...(body.webhookSecret?.trim() ? { webhookSecret: body.webhookSecret.trim() } : {}),
+    ...(body.brevoApiKey?.trim() ? { brevoApiKey: body.brevoApiKey.trim() } : {}),
+    ...(body.resendApiKey?.trim() ? { resendApiKey: body.resendApiKey.trim() } : {}),
   };
 
   const runtime = resolveEffectiveEmailOtpConfig(mergedCfg, db.imap);
   if (!runtime.configured) {
     return res.status(400).json({
       error:
-        'Configure a Gmail address and 16-char Google App Password (or enable Reuse FamPay IMAP Gmail) first.',
+        'Configure a Google Apps Script HTTPS Gmail Relay URL (recommended for Railway), Brevo/Resend HTTPS API Key, or Gmail + 16-char Google App Password first.',
     });
   }
 
@@ -4985,7 +5057,12 @@ app.use(
 // ============================================================
 async function startServer() {
   const isProduction =
-    process.env.NODE_ENV === 'production' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+    process.env.NODE_ENV === 'production' ||
+    Boolean(
+      process.env.RAILWAY_ENVIRONMENT ||
+        process.env.RAILWAY_PROJECT_ID ||
+        process.env.RAILWAY_SERVICE_NAME,
+    );
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
@@ -4996,19 +5073,25 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const publicDir = path.resolve(__dirname, 'public');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+    }
+    if (fs.existsSync(publicDir)) {
+      app.use(express.static(publicDir));
+    }
     app.get('*', (_req, res) => {
       const indexFile = path.join(distDir, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);
       } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
+        res.status(503).send('Application build is starting up. Please refresh in a moment.');
       }
     });
   }
 
   let lastImapRun = 0;
-  setInterval(() => {
+  const depositSyncInterval = setInterval(() => {
     const db = getDb();
     if (db.imap.enabled && db.imap.email && db.imap.appPassword) {
       const intervalMs = Math.max(10, Number(db.imap.pollIntervalSec) || 15) * 1000;
@@ -5026,10 +5109,11 @@ async function startServer() {
       void syncPendingDepositsViaBharatpe().catch(() => {});
     }
   }, 10_000);
+  depositSyncInterval.unref();
 
   // Automatic scheduled GitHub Full DB Backup (default every 2 hours = 120 mins)
   // Removes the previous backup file and uploads the latest snapshot
-  setInterval(() => {
+  const backupInterval = setInterval(() => {
     const db = getDb();
     const cfg = db.githubBackup;
     if (!cfg.enabled || !cfg.repo.trim() || !resolveGithubBackupToken()) return;
@@ -5038,6 +5122,7 @@ async function startServer() {
     if (Number.isFinite(lastMs) && lastMs > 0 && Date.now() - lastMs < intervalMs) return;
     void runGithubFullBackup('auto').catch(() => {});
   }, 60_000);
+  backupInterval.unref();
 
   const httpServer = http.createServer(app);
   attachSupportWebSocketServer(httpServer);
@@ -5045,6 +5130,49 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AadityaTg.Store server running on http://0.0.0.0:${PORT}`);
   });
+
+  // Graceful shutdown for Railway / Docker / Cloud Run rolling restarts (exits with code 0 instead of SIGTERM error)
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}, shutting down cleanly...`);
+    clearInterval(depositSyncInterval);
+    clearInterval(backupInterval);
+    try {
+      saveDb();
+    } catch {
+      // ignore flush error during shutdown
+    }
+    for (const client of supportWsClients) {
+      try {
+        client.ws.terminate();
+      } catch {
+        // ignore ws close error
+      }
+    }
+    supportWsClients.clear();
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 3500);
+    forceTimer.unref();
+    httpServer.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[Server] Unhandled promise rejection:', reason instanceof Error ? reason.message : reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[Server] Uncaught exception:', err?.message || err);
+  });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server] Fatal startup error:', err);
+  process.exit(1);
+});
