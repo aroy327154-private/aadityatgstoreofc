@@ -769,6 +769,21 @@ export const AdminPaymentsView: React.FC = () => {
             </div>
 
             <div>
+              <label className="text-xs text-slate-500">Deposit Rate ($1 = ₹)</label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                step={0.5}
+                value={p.depositUsdRate ?? 100}
+                onChange={(e) =>
+                  setP({ ...p, depositUsdRate: Math.min(500, Math.max(1, Number(e.target.value) || 100)) })
+                }
+                className="mt-1 w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono focus:border-emerald-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
               <label className="text-xs text-slate-500">Under-Paid Coverage (%)</label>
               <input
                 type="number"
@@ -844,6 +859,7 @@ export const AdminPaymentsView: React.FC = () => {
                     oxapayFeePaidByPayer: p.oxapayFeePaidByPayer !== false,
                     oxapayUnderPaidCoverage: Number(p.oxapayUnderPaidCoverage ?? 2.5),
                     oxapaySandbox: Boolean(p.oxapaySandbox),
+                    depositUsdRate: Number(p.depositUsdRate) || 100,
                   },
                   'Crypto (OxaPay)',
                 );

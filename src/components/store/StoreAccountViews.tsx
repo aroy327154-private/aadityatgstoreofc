@@ -47,6 +47,7 @@ export const DepositView: React.FC = () => {
   } = useStore();
   const [method, setMethod] = useState<'upi' | 'fampay' | 'bharatpe' | 'crypto' | 'usdt'>('upi');
   const [amount, setAmount] = useState<string>('500');
+  const [usdInputMode, setUsdInputMode] = useState<'usd' | 'inr'>('usd');
   const [utr, setUtr] = useState<string>('');
   const [screenshot, setScreenshot] = useState<string>('');
   const [screenshotName, setScreenshotName] = useState<string>('');
@@ -59,9 +60,24 @@ export const DepositView: React.FC = () => {
   const shotInputRef = useRef<HTMLInputElement | null>(null);
 
   const p = userState?.payments;
-  const usdtRate = userState?.settings.usdtRate || 92;
+  const depositUsdRate = Math.max(1, Number(p?.depositUsdRate) || 100);
   const isFampayAuto = Boolean(userState?.imapAutoVerifyEnabled);
   const isBharatpeAuto = Boolean(userState?.bharatpeAutoVerifyEnabled);
+
+  const isSelectedUsdMethod = method === 'crypto' || method === 'usdt';
+  const activeCurrencyMode: 'usd' | 'inr' = isSelectedUsdMethod ? usdInputMode : 'inr';
+  const rawNumericInput = parseFloat(amount) || 0;
+  const computedInrAmount =
+    activeCurrencyMode === 'usd'
+      ? Number((rawNumericInput * depositUsdRate).toFixed(2))
+      : Number(rawNumericInput.toFixed(2));
+  const computedUsdAmount = Number((computedInrAmount / depositUsdRate).toFixed(2));
+
+  const formatUsdShort = (val: number) =>
+    `$${val.toLocaleString('en-US', {
+      minimumFractionDigits: Number.isInteger(val) ? 0 : 2,
+      maximumFractionDigits: 2,
+    })}`;
 
   const enabledMethods = useMemo(() => {
     const normalizeRange = (rawMin: number | undefined, rawMax: number | undefined, dMin: number, dMax: number) => {
@@ -75,13 +91,14 @@ export const DepositView: React.FC = () => {
     const cryptoRange = normalizeRange(p?.oxapayMin, p?.oxapayMax, 100, 500000);
     const usdtRange = normalizeRange(p?.usdtMin, p?.usdtMax, 100, 500000);
 
-    const parsedAmt = parseFloat(amount) || 0;
+    const parsedAmt = computedInrAmount;
 
     const all = [
       {
         id: 'upi' as const,
         title: 'UPI Manual',
         sub: 'Any UPI app · Admin verification',
+        isUsd: false,
         min: manualRange.min,
         max: manualRange.max,
         icon: WalletIcon,
@@ -95,6 +112,7 @@ export const DepositView: React.FC = () => {
         id: 'fampay' as const,
         title: 'Fampay UPI',
         sub: isFampayAuto ? 'Instant Auto UTR Verification' : 'Submit UTR / Payment ID',
+        isUsd: false,
         min: fampayRange.min,
         max: fampayRange.max,
         icon: Zap,
@@ -108,6 +126,7 @@ export const DepositView: React.FC = () => {
         id: 'bharatpe' as const,
         title: 'BharatPe UPI',
         sub: isBharatpeAuto ? 'Instant Auto UTR Verification' : 'Submit UTR for verification',
+        isUsd: false,
         min: bharatpeRange.min,
         max: bharatpeRange.max,
         icon: Smartphone,
@@ -120,7 +139,8 @@ export const DepositView: React.FC = () => {
       {
         id: 'crypto' as const,
         title: 'Crypto',
-        sub: 'BTC, USDT, LTC, TRX, TON & 20+ Coins · Instant Auto',
+        sub: `Rate $1 = ₹${depositUsdRate} · BTC, USDT, LTC, TRX, TON`,
+        isUsd: true,
         min: cryptoRange.min,
         max: cryptoRange.max,
         icon: Coins,
@@ -131,7 +151,8 @@ export const DepositView: React.FC = () => {
       {
         id: 'usdt' as const,
         title: 'USDT (TRC20)',
-        sub: `Rate ₹${usdtRate} / USDT · Admin verify`,
+        sub: `Rate $1 = ₹${depositUsdRate} · Admin verify`,
+        isUsd: true,
         min: usdtRange.min,
         max: usdtRange.max,
         icon: CreditCard,
@@ -141,20 +162,33 @@ export const DepositView: React.FC = () => {
       },
     ];
     return all.filter((m) => m.enabled);
-  }, [p, usdtRate, amount, isFampayAuto, isBharatpeAuto]);
+  }, [p, depositUsdRate, computedInrAmount, isFampayAuto, isBharatpeAuto]);
 
   useEffect(() => {
     if (enabledMethods.length > 0 && !enabledMethods.some((m) => m.id === method)) {
-      setMethod(enabledMethods[0].id);
+      const next = enabledMethods[0];
+      setMethod(next.id);
+      if (next.isUsd) {
+        setUsdInputMode('usd');
+        setAmount(String(Math.max(1, Number((Math.max(next.min, 500) / depositUsdRate).toFixed(2)))));
+      } else {
+        setAmount(String(Math.max(next.min, Math.min(next.max, 500))));
+      }
     }
-  }, [enabledMethods, method]);
+  }, [enabledMethods, method, depositUsdRate]);
 
   const activeMethod = enabledMethods.find((m) => m.id === method) || enabledMethods[0];
   const isCryptoMethod = activeMethod?.id === 'crypto';
+  const isUsdMethod = Boolean(activeMethod?.isUsd);
   const isSelectedAutoMethod =
     (activeMethod?.id === 'fampay' && isFampayAuto) ||
     (activeMethod?.id === 'bharatpe' && isBharatpeAuto) ||
     isCryptoMethod;
+
+  const minUsd = activeMethod ? Number((activeMethod.min / depositUsdRate).toFixed(2)) : 1;
+  const maxUsd = activeMethod ? Number((activeMethod.max / depositUsdRate).toFixed(2)) : 5000;
+  const isBelowMin = Boolean(activeMethod && computedInrAmount > 0 && computedInrAmount < activeMethod.min);
+  const isAboveMax = Boolean(activeMethod && computedInrAmount > activeMethod.max);
 
   const liveCryptoDeposit = useMemo(() => {
     if (!cryptoInvoice) return null;
@@ -202,6 +236,22 @@ export const DepositView: React.FC = () => {
 
   const amountPresets = useMemo(() => {
     if (!activeMethod) return ['100', '500', '1000', '2000'];
+    if (isUsdMethod && activeCurrencyMode === 'usd') {
+      const baseUsd = [1, 5, 10, 25, 50].filter((val) => val >= minUsd && val <= maxUsd);
+      if (baseUsd.length >= 2) return baseUsd.slice(0, 4).map(String);
+      const dynUsd = Array.from(
+        new Set([
+          minUsd,
+          Math.min(maxUsd, Number((minUsd * 2).toFixed(2))),
+          Math.min(maxUsd, Number((minUsd * 5).toFixed(2))),
+          maxUsd,
+        ]),
+      )
+        .filter((val) => val >= minUsd && val <= maxUsd)
+        .sort((a, b) => a - b)
+        .slice(0, 4);
+      return dynUsd.map(String);
+    }
     const base = [100, 500, 1000, 2000, 5000].filter(
       (val) => val >= activeMethod.min && val <= activeMethod.max,
     );
@@ -218,13 +268,36 @@ export const DepositView: React.FC = () => {
       .sort((a, b) => a - b)
       .slice(0, 4);
     return dynamic.map(String);
-  }, [activeMethod]);
+  }, [activeMethod, isUsdMethod, activeCurrencyMode, minUsd, maxUsd]);
 
   const handleSelectMethod = (m: (typeof enabledMethods)[number]) => {
+    const prevWasUsd = isUsdMethod;
     setMethod(m.id);
-    const current = parseFloat(amount) || 0;
-    if (current < m.min) setAmount(String(m.min));
-    else if (current > m.max) setAmount(String(m.max));
+    const currentInr = computedInrAmount || 500;
+    const clampedInr = Math.min(m.max, Math.max(m.min, currentInr));
+    if (m.isUsd) {
+      const nextMode = prevWasUsd ? usdInputMode : 'usd';
+      setUsdInputMode(nextMode);
+      if (nextMode === 'usd') {
+        setAmount(String(Number((clampedInr / depositUsdRate).toFixed(2))));
+      } else {
+        setAmount(String(Math.round(clampedInr)));
+      }
+    } else {
+      setAmount(String(Math.round(clampedInr)));
+    }
+  };
+
+  const handleToggleCurrencyMode = (nextMode: 'usd' | 'inr') => {
+    if (nextMode === usdInputMode || !isUsdMethod) return;
+    if (nextMode === 'usd') {
+      const nextUsd = Number((computedInrAmount / depositUsdRate).toFixed(2));
+      setAmount(nextUsd > 0 ? String(nextUsd) : '');
+    } else {
+      const nextInr = Number(computedInrAmount.toFixed(2));
+      setAmount(nextInr > 0 ? String(nextInr) : '');
+    }
+    setUsdInputMode(nextMode);
   };
 
   useEffect(() => {
@@ -334,13 +407,19 @@ export const DepositView: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeMethod) return;
-    const num = parseFloat(amount) || 0;
+    const num = computedInrAmount;
     if (num < activeMethod.min) {
-      showToast(`Minimum deposit for ${activeMethod.title} is ${formatMoneyCompact(activeMethod.min)}`, 'err');
+      const minText = activeMethod.isUsd
+        ? `${formatUsdShort(minUsd)} (${formatMoneyCompact(activeMethod.min)})`
+        : formatMoneyCompact(activeMethod.min);
+      showToast(`Minimum deposit for ${activeMethod.title} is ${minText}`, 'err');
       return;
     }
     if (num > activeMethod.max) {
-      showToast(`Maximum deposit for ${activeMethod.title} is ${formatMoneyCompact(activeMethod.max)}`, 'err');
+      const maxText = activeMethod.isUsd
+        ? `${formatUsdShort(maxUsd)} (${formatMoneyCompact(activeMethod.max)})`
+        : formatMoneyCompact(activeMethod.max);
+      showToast(`Maximum deposit for ${activeMethod.title} is ${maxText}`, 'err');
       return;
     }
 
@@ -439,7 +518,9 @@ export const DepositView: React.FC = () => {
                     <div className="font-semibold text-sm text-slate-900 dark:text-white">{m.title}</div>
                     <div className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5 truncate">{m.sub}</div>
                     <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 mt-1 tabular-nums">
-                      Min {formatMoneyCompact(m.min)} · Max {formatMoneyCompact(m.max)}
+                      {m.isUsd
+                        ? `Min ${formatUsdShort(Number((m.min / depositUsdRate).toFixed(2)))} (${formatMoneyCompact(m.min)}) · Max ${formatUsdShort(Number((m.max / depositUsdRate).toFixed(2)))}`
+                        : `Min ${formatMoneyCompact(m.min)} · Max ${formatMoneyCompact(m.max)}`}
                     </div>
                   </div>
                 </button>
@@ -449,27 +530,57 @@ export const DepositView: React.FC = () => {
 
           <form onSubmit={handleSubmit} className="md:col-span-7 glass-card rounded-[28px] p-6 space-y-5">
             <div>
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <label className="block text-sm font-medium text-slate-700 dark:text-zinc-300">Amount (₹)</label>
-                {activeMethod && (
-                  <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
-                    Min {formatMoneyCompact(activeMethod.min)} · Max {formatMoneyCompact(activeMethod.max)}
-                  </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <label className="block text-sm font-semibold text-slate-800 dark:text-zinc-200">
+                  {activeCurrencyMode === 'usd' ? 'Deposit Amount ($ USD)' : 'Deposit Amount (₹ INR)'}
+                </label>
+                {isUsdMethod ? (
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-white/10 border border-slate-200/80 dark:border-white/15">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCurrencyMode('usd')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        activeCurrencyMode === 'usd'
+                          ? 'bg-slate-900 dark:bg-white text-white dark:text-black shadow-2xs'
+                          : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      USD ($)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleCurrencyMode('inr')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        activeCurrencyMode === 'inr'
+                          ? 'bg-slate-900 dark:bg-white text-white dark:text-black shadow-2xs'
+                          : 'text-slate-600 dark:text-zinc-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      INR (₹)
+                    </button>
+                  </div>
+                ) : (
+                  activeMethod && (
+                    <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      Min {formatMoneyCompact(activeMethod.min)} · Max {formatMoneyCompact(activeMethod.max)}
+                    </span>
+                  )
                 )}
               </div>
+
               <div className="flex flex-wrap gap-2 mb-3">
                 {amountPresets.map((preset) => (
                   <button
                     key={preset}
                     type="button"
                     onClick={() => setAmount(preset)}
-                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-mono font-semibold transition-all cursor-pointer ${
+                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-mono font-semibold transition-all cursor-pointer tabular-nums ${
                       amount === preset
                         ? 'btn-premium text-white'
                         : 'bg-white/75 dark:bg-slate-900/75 border border-white/90 dark:border-slate-700/80 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                     }`}
                   >
-                    ₹{preset}
+                    {activeCurrencyMode === 'usd' ? `$${preset}` : `₹${preset}`}
                   </button>
                 ))}
               </div>
@@ -481,10 +592,83 @@ export const DepositView: React.FC = () => {
                   const clean = e.target.value.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1');
                   setAmount(clean === '' ? '' : clean.replace(/^0+(?=\d)/, ''));
                 }}
-                placeholder={`Enter amount (${formatMoneyCompact(activeMethod?.min ?? 10)} – ${formatMoneyCompact(activeMethod?.max ?? 50000)})`}
-                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl glass-input border border-slate-200/90 dark:border-slate-700/75 text-sm font-mono focus:outline-none"
+                placeholder={
+                  activeCurrencyMode === 'usd'
+                    ? `Enter USD amount (${formatUsdShort(minUsd)} – ${formatUsdShort(maxUsd)})`
+                    : `Enter amount (${formatMoneyCompact(activeMethod?.min ?? 10)} – ${formatMoneyCompact(activeMethod?.max ?? 50000)})`
+                }
+                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl glass-input border border-slate-200/90 dark:border-slate-700/75 text-sm font-mono tabular-nums focus:outline-none"
               />
             </div>
+
+            {/* Complete Live Deposit Breakdown — visible for every payment method */}
+            {activeMethod && (
+              <div className="rounded-2xl border border-slate-200/90 dark:border-white/15 bg-slate-50/85 dark:bg-white/[0.04] p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200/80 dark:border-white/10">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
+                    You Will Receive (Wallet Credit)
+                  </span>
+                  <span className="font-display text-lg font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                    {formatMoney(computedInrAmount)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-slate-500 dark:text-zinc-400">Amount to Pay</span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                      {activeMethod.id === 'crypto'
+                        ? `$${computedUsdAmount.toFixed(2)} USD`
+                        : activeMethod.id === 'usdt'
+                          ? `${computedUsdAmount.toFixed(2)} USDT`
+                          : formatMoney(computedInrAmount)}
+                    </span>
+                  </div>
+
+                  {isUsdMethod ? (
+                    <div className="flex flex-col gap-0.5 text-right">
+                      <span className="text-slate-500 dark:text-zinc-400">Exchange Rate</span>
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        $1 = ₹{depositUsdRate}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-0.5 text-right">
+                      <span className="text-slate-500 dark:text-zinc-400">Platform Fee</span>
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                        ₹0 (No extra fee)
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-0.5 pt-2 border-t border-slate-200/70 dark:border-white/10">
+                    <span className="text-slate-500 dark:text-zinc-400">Minimum Deposit</span>
+                    <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200 tabular-nums">
+                      {isUsdMethod
+                        ? `${formatUsdShort(minUsd)} (${formatMoneyCompact(activeMethod.min)})`
+                        : formatMoneyCompact(activeMethod.min)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-0.5 text-right pt-2 border-t border-slate-200/70 dark:border-white/10">
+                    <span className="text-slate-500 dark:text-zinc-400">Maximum Deposit</span>
+                    <span className="font-mono font-semibold text-slate-800 dark:text-zinc-200 tabular-nums">
+                      {isUsdMethod
+                        ? `${formatUsdShort(maxUsd)} (${formatMoneyCompact(activeMethod.max)})`
+                        : formatMoneyCompact(activeMethod.max)}
+                    </span>
+                  </div>
+                </div>
+
+                {(isBelowMin || isAboveMax) && (
+                  <div className="pt-2 border-t border-red-200/70 dark:border-red-500/25 text-xs font-semibold text-red-600 dark:text-red-400">
+                    {isBelowMin
+                      ? `Amount is below minimum deposit (${isUsdMethod ? `${formatUsdShort(minUsd)} / ${formatMoneyCompact(activeMethod.min)}` : formatMoneyCompact(activeMethod.min)}).`
+                      : `Amount exceeds maximum deposit (${isUsdMethod ? `${formatUsdShort(maxUsd)} / ${formatMoneyCompact(activeMethod.max)}` : formatMoneyCompact(activeMethod.max)}).`}
+                  </div>
+                )}
+              </div>
+            )}
 
             {isCryptoMethod ? (
               <div className="space-y-4">
@@ -495,14 +679,8 @@ export const DepositView: React.FC = () => {
                       USDT · BTC · LTC · TRX · TON · ETH
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
-                    <span>Estimated USD Invoice</span>
-                    <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
-                      ${Math.max(0.1, (parseFloat(amount) || 0) / usdtRate).toFixed(2)} USD (₹{usdtRate}/USD)
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-emerald-800 dark:text-emerald-300/90 pt-1">
-                    Instant automatic credit — choose any supported cryptocurrency on the secure checkout page. No UTR or screenshot needed.
+                  <div className="text-[11px] text-emerald-800 dark:text-emerald-300/90">
+                    Instant automatic credit at $1 = ₹{depositUsdRate} — choose any supported cryptocurrency on the secure checkout page. No UTR or screenshot needed.
                   </div>
                 </div>
 
@@ -510,11 +688,11 @@ export const DepositView: React.FC = () => {
                   <div className="rounded-2xl border border-slate-200 dark:border-white/15 bg-white/80 dark:bg-black/50 p-4 sm:p-5 space-y-4">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div>
-                        <div className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                          Crypto Invoice Ready
+                        <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                          Crypto Invoice Ready · $1 = ₹{cryptoInvoice.rate}
                         </div>
                         <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-                          {formatMoney(cryptoInvoice.amountInr)} · ${cryptoInvoice.amountUsd.toFixed(2)} USD
+                          Pay ${cryptoInvoice.amountUsd.toFixed(2)} USD → Receive {formatMoney(cryptoInvoice.amountInr)}
                         </div>
                       </div>
                       <span
@@ -727,9 +905,9 @@ export const DepositView: React.FC = () => {
                         </button>
                       </div>
                       <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                        <span>Estimated USDT</span>
-                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                          {((parseFloat(amount) || 0) / usdtRate).toFixed(2)} USDT
+                        <span>Send Exact USDT ($1 = ₹{depositUsdRate})</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                          {computedUsdAmount.toFixed(2)} USDT → {formatMoney(computedInrAmount)}
                         </span>
                       </div>
                     </>

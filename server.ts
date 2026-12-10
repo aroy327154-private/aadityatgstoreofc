@@ -3023,7 +3023,7 @@ app.post('/api/payments/oxapay/invoice', async (req, res) => {
     });
   }
 
-  const rate = Math.max(1, Number(db.settings.usdtRate) || 92);
+  const rate = Math.max(1, Number(p.depositUsdRate) || 100);
   const amountUsd = Math.max(0.1, Number((numAmount / rate).toFixed(2)));
   const nextId = db.deposits.reduce((m, d) => Math.max(m, d.id), 0) + 1;
   const orderId = `ATS-DEP-${nextId}-${Date.now().toString(36).toUpperCase()}`;
@@ -3915,6 +3915,13 @@ app.put('/api/admin/payments', (req, res) => {
     if (Number.isFinite(cov)) {
       db.payments.oxapayUnderPaidCoverage = Math.min(60, Math.max(0, Math.round(cov * 100) / 100));
     }
+  }
+  if (body.depositUsdRate !== undefined) {
+    const depRate = Number(body.depositUsdRate);
+    if (!Number.isFinite(depRate) || depRate < 1 || depRate > 500) {
+      return res.status(400).json({ error: 'Deposit USD rate must be between ₹1 and ₹500 per $1' });
+    }
+    db.payments.depositUsdRate = Math.round(depRate * 100) / 100;
   }
   if (typeof body.bharatpeProxyUrl === 'string') {
     const cleanProxy = body.bharatpeProxyUrl.trim().slice(0, 500);

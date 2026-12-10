@@ -318,6 +318,7 @@ export interface PaymentSettings {
   oxapayFeePaidByPayer?: boolean;
   oxapayUnderPaidCoverage?: number;
   oxapaySandbox?: boolean;
+  depositUsdRate?: number;
 }
 
 export interface ImapSettingsView {

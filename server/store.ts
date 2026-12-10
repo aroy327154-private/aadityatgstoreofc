@@ -213,6 +213,7 @@ export interface ServerPaymentSettings {
   oxapayFeePaidByPayer: boolean;
   oxapayUnderPaidCoverage: number;
   oxapaySandbox: boolean;
+  depositUsdRate: number;
 }
 
 export interface ServerImapSettings {
@@ -507,6 +508,7 @@ const INITIAL_DB: PersistedDb = {
     oxapayFeePaidByPayer: true,
     oxapayUnderPaidCoverage: 2.5,
     oxapaySandbox: false,
+    depositUsdRate: 100,
   },
   imap: {
     enabled: false,
@@ -852,6 +854,7 @@ function sanitizePaymentsForUser(p: ServerPaymentSettings) {
   } = p;
   return {
     ...rest,
+    depositUsdRate: Math.max(1, Number(p.depositUsdRate) || 100),
     oxapayConfigured: Boolean((p.oxapayMerchantKey || '').trim() || (process.env.OXAPAY_MERCHANT_API_KEY || '').trim()),
   };
 }
@@ -861,6 +864,7 @@ function sanitizePaymentsForAdmin(p: ServerPaymentSettings) {
   const effectiveOxaKey = (oxapayMerchantKey || '').trim() || (process.env.OXAPAY_MERCHANT_API_KEY || '').trim();
   return {
     ...rest,
+    depositUsdRate: Math.max(1, Number(p.depositUsdRate) || 100),
     bharatpeTokenConfigured: Boolean(bharatpeToken),
     bharatpeTokenMask: maskSecret(bharatpeToken || ''),
     bharatpeCookieConfigured: Boolean(bharatpeCookie),
