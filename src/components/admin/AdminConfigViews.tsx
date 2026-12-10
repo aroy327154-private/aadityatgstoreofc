@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  EyeOff,
   GitBranch,
   KeyRound,
   Mail,
@@ -196,6 +197,8 @@ export const AdminPaymentsView: React.FC = () => {
   const [testingBp, setTestingBp] = useState(false);
   const [syncingBp, setSyncingBp] = useState(false);
   const [oxaKey, setOxaKey] = useState('');
+  const [showOxaKey, setShowOxaKey] = useState(false);
+  const [savingOxa, setSavingOxa] = useState(false);
   const [testingOxa, setTestingOxa] = useState(false);
   const webhookUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/oxapay` : '/api/webhooks/oxapay';
@@ -532,7 +535,7 @@ export const AdminPaymentsView: React.FC = () => {
             <button
               type="button"
               onClick={async () => {
-                await savePaymentSettings(
+                const ok = await savePaymentSettings(
                   {
                     bharatpeUpi: p.bharatpeUpi,
                     bharatpeMid: p.bharatpeMid,
@@ -547,8 +550,10 @@ export const AdminPaymentsView: React.FC = () => {
                   },
                   'BharatPe',
                 );
-                setBpToken('');
-                setBpCookie('');
+                if (ok) {
+                  setBpToken('');
+                  setBpCookie('');
+                }
               }}
               className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors"
             >
@@ -719,17 +724,30 @@ export const AdminPaymentsView: React.FC = () => {
                   </span>
                 )}
               </label>
-              <input
-                type="password"
-                value={oxaKey}
-                onChange={(e) => setOxaKey(e.target.value)}
-                placeholder={
-                  p.oxapayKeyConfigured
-                    ? 'Leave blank to keep saved Merchant API Key'
-                    : 'Paste Merchant API Key from app.oxapay.com'
-                }
-                className="mt-1 w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono focus:border-emerald-600 focus:outline-none"
-              />
+              <div className="relative mt-1">
+                <input
+                  type={showOxaKey ? 'text' : 'password'}
+                  value={oxaKey}
+                  onChange={(e) => setOxaKey(e.target.value)}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder={
+                    p.oxapayKeyConfigured
+                      ? 'Leave blank to keep saved Merchant API Key'
+                      : 'Paste Merchant API Key from app.oxapay.com'
+                  }
+                  className="w-full min-h-[40px] pl-3 pr-10 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono focus:border-emerald-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowOxaKey((prev) => !prev)}
+                  aria-label={showOxaKey ? 'Hide OxaPay key' : 'Show OxaPay key'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  {showOxaKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <div>
@@ -848,26 +866,34 @@ export const AdminPaymentsView: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
+              disabled={savingOxa}
               onClick={async () => {
-                await savePaymentSettings(
-                  {
-                    oxapayEnabled: Boolean(p.oxapayEnabled),
-                    ...(oxaKey.trim() ? { oxapayMerchantKey: oxaKey.trim() } : {}),
-                    oxapayMin: Number(p.oxapayMin) || 100,
-                    oxapayMax: Number(p.oxapayMax) || 500000,
-                    oxapayLifetime: Number(p.oxapayLifetime) || 60,
-                    oxapayFeePaidByPayer: p.oxapayFeePaidByPayer !== false,
-                    oxapayUnderPaidCoverage: Number(p.oxapayUnderPaidCoverage ?? 2.5),
-                    oxapaySandbox: Boolean(p.oxapaySandbox),
-                    depositUsdRate: Number(p.depositUsdRate) || 100,
-                  },
-                  'Crypto (OxaPay)',
-                );
-                if (oxaKey.trim()) setOxaKey('');
+                setSavingOxa(true);
+                try {
+                  const trimmedKey = oxaKey.trim();
+                  const shouldAutoEnable = Boolean(trimmedKey && !p.oxapayKeyConfigured && !p.oxapayEnabled);
+                  const ok = await savePaymentSettings(
+                    {
+                      oxapayEnabled: shouldAutoEnable ? true : Boolean(p.oxapayEnabled),
+                      ...(trimmedKey ? { oxapayMerchantKey: trimmedKey } : {}),
+                      oxapayMin: Number(p.oxapayMin) || 100,
+                      oxapayMax: Number(p.oxapayMax) || 500000,
+                      oxapayLifetime: Number(p.oxapayLifetime) || 60,
+                      oxapayFeePaidByPayer: p.oxapayFeePaidByPayer !== false,
+                      oxapayUnderPaidCoverage: Number(p.oxapayUnderPaidCoverage ?? 2.5),
+                      oxapaySandbox: Boolean(p.oxapaySandbox),
+                      depositUsdRate: Number(p.depositUsdRate) || 100,
+                    },
+                    'Crypto (OxaPay)',
+                  );
+                  if (ok && trimmedKey) setOxaKey('');
+                } finally {
+                  setSavingOxa(false);
+                }
               }}
-              className="min-h-[42px] px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-colors cursor-pointer"
+              className="min-h-[42px] px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold transition-colors cursor-pointer"
             >
-              Save Crypto (OxaPay)
+              {savingOxa ? 'Saving…' : 'Save Crypto (OxaPay)'}
             </button>
 
             <button

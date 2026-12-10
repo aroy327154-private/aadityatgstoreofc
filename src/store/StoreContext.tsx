@@ -243,7 +243,7 @@ interface StoreContextValue {
       clearOxapayMerchantKey?: boolean;
     },
     label: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   testOxaPaySettings: (draft?: { merchantKey?: string }) => Promise<void>;
   testBharatpeSettings: (draft?: {
     merchantId?: string;
@@ -716,11 +716,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (res.ok) setUserState(res.data);
   }, [userToken]);
 
+  const handleAdminUnauthorized = useCallback(
+    (notify = true) => {
+      setAdminToken(null);
+      setAdminSession(null);
+      setAdminData(null);
+      setViewAsState(null);
+      if (notify) {
+        showToast('Admin session expired — please sign in again.', 'err');
+      }
+    },
+    [showToast],
+  );
+
   const refreshAdminState = useCallback(async () => {
     if (!adminToken) return;
     const res = await apiRequest<{ data: AdminStoreData }>('/api/admin/state', {}, adminToken);
+    if (res.status === 401) {
+      handleAdminUnauthorized(false);
+      return;
+    }
     if (res.ok) setAdminData(res.data.data);
-  }, [adminToken]);
+  }, [adminToken, handleAdminUnauthorized]);
 
   const openTicketChat = useCallback(
     (ticketId: number) => {
@@ -1917,12 +1934,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const adminMutate = useCallback(
     async (url: string, method: string, body?: unknown, successMsg?: string) => {
-      if (!adminToken) return false;
       const res = await apiRequest<{ data: AdminStoreData }>(
         url,
         { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) },
         adminToken,
       );
+      if (res.status === 401) {
+        handleAdminUnauthorized(true);
+        return false;
+      }
       if (!res.ok) {
         showToast(res.data.error || 'Action failed', 'err');
         return false;
@@ -1934,7 +1954,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (successMsg) showToast(successMsg);
       return true;
     },
-    [adminToken, userToken, refreshUserState, showToast],
+    [adminToken, userToken, refreshUserState, showToast, handleAdminUnauthorized],
   );
 
   const updateUser = useCallback(
@@ -2127,43 +2147,49 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       },
       label: string,
     ) => {
-      await adminMutate('/api/admin/payments', 'PUT', patch, `${label} settings saved`);
+      return adminMutate('/api/admin/payments', 'PUT', patch, `${label} settings saved`);
     },
     [adminMutate],
   );
 
   const testOxaPaySettings = useCallback(
     async (draft?: { merchantKey?: string }) => {
-      if (!adminToken) return;
       const res = await apiRequest<{ ok: boolean; detail: string }>(
         '/api/admin/oxapay/test',
         { method: 'POST', body: JSON.stringify(draft || {}) },
         adminToken,
       );
+      if (res.status === 401) {
+        handleAdminUnauthorized(true);
+        return;
+      }
       if (!res.ok) {
         showToast(res.data.error || 'OxaPay API test failed', 'err');
         return;
       }
       showToast(res.data.detail);
     },
-    [adminToken, showToast],
+    [adminToken, showToast, handleAdminUnauthorized],
   );
 
   const testBharatpeSettings = useCallback(
     async (draft?: { merchantId?: string; token?: string; cookie?: string; proxyUrl?: string }) => {
-      if (!adminToken) return;
       const res = await apiRequest<{ ok: boolean; detail: string }>(
         '/api/admin/bharatpe/test',
         { method: 'POST', body: JSON.stringify(draft || {}) },
         adminToken,
       );
+      if (res.status === 401) {
+        handleAdminUnauthorized(true);
+        return;
+      }
       if (!res.ok) {
         showToast(res.data.error || 'BharatPe test failed', 'err');
         return;
       }
       showToast(res.data.detail);
     },
-    [adminToken, showToast],
+    [adminToken, showToast, handleAdminUnauthorized],
   );
 
   const syncBharatpeDeposits = useCallback(async () => {

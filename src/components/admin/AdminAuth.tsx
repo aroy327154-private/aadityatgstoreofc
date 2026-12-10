@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowLeft, KeyRound, Lock, Moon, Shield, Sun, User } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Moon, Shield, Sun, User } from 'lucide-react';
 import { useStore } from '../../store/StoreContext';
 import { LiveAmbientBackdrop } from '../store/LiveAmbientBackdrop';
 
@@ -9,6 +9,7 @@ export const AdminAuth: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const isDark = theme === 'dark';
@@ -34,7 +35,7 @@ export const AdminAuth: React.FC = () => {
     }
 
     setSubmitting(true);
-    const res = await loginAdmin(username, password);
+    const res = await loginAdmin(username.trim(), password);
     setSubmitting(false);
     if (!res.ok && res.error) setError(res.error);
   };
@@ -108,6 +109,9 @@ export const AdminAuth: React.FC = () => {
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="Enter admin Gmail or username"
                   autoComplete="username"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   className="w-full min-h-[46px] pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white text-sm focus:border-emerald-600 focus:outline-none"
                 />
               </div>
@@ -121,15 +125,26 @@ export const AdminAuth: React.FC = () => {
                 <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   id="adm-pass"
-                  type="password"
+                  type={showPassword ? 'text' : 'password'}
                   required
                   minLength={adminSetupRequired ? 6 : 1}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={adminSetupRequired ? 'Minimum 6 characters' : 'Enter password'}
                   autoComplete={adminSetupRequired ? 'new-password' : 'current-password'}
-                  className="w-full min-h-[46px] pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white text-sm focus:border-emerald-600 focus:outline-none"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  className="w-full min-h-[46px] pl-10 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white text-sm focus:border-emerald-600 focus:outline-none"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
               </div>
             </div>
 
@@ -142,13 +157,16 @@ export const AdminAuth: React.FC = () => {
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     id="adm-pass-confirm"
-                    type="password"
+                    type={showPassword ? 'text' : 'password'}
                     required
                     minLength={6}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
                     autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     className="w-full min-h-[46px] pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white text-sm focus:border-emerald-600 focus:outline-none"
                   />
                 </div>

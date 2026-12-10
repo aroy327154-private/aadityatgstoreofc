@@ -3310,6 +3310,30 @@ app.post('/api/admin/claim', (req, res) => {
   return res.status(201).json({ token, adminUsername: cleanUser, data: getAdminPayload() });
 });
 
+function matchesPrimaryAdminLoginId(userKey: string, primaryUsername: string): boolean {
+  const primaryLower = primaryUsername.trim().toLowerCase();
+  if (!primaryLower) return false;
+  if (safeStringEqual(userKey, primaryLower)) return true;
+  const atIdx = primaryLower.indexOf('@');
+  if (atIdx > 0) {
+    const localPart = primaryLower.slice(0, atIdx);
+    if (localPart && safeStringEqual(userKey, localPart)) return true;
+  }
+  return false;
+}
+
+function matchesAdminSecret(rawPass: string, expected: string): boolean {
+  if (safeStringEqual(rawPass, expected)) return true;
+  const trimmed = rawPass.trim();
+  return Boolean(trimmed) && trimmed !== rawPass && safeStringEqual(trimmed, expected);
+}
+
+function matchesAdminPasswordHash(rawPass: string, passwordHash: string): boolean {
+  if (verifyPassword(rawPass, passwordHash)) return true;
+  const trimmed = rawPass.trim();
+  return Boolean(trimmed) && trimmed !== rawPass && verifyPassword(trimmed, passwordHash);
+}
+
 app.post('/api/admin/login', (req, res) => {
   const ip = getClientIp(req);
   const { username, password } = req.body as { username?: string; password?: string };
@@ -3323,7 +3347,7 @@ app.post('/api/admin/login', (req, res) => {
   ) {
     return res.status(429).json({ error: 'Too many failed login attempts. Please wait a few minutes and try again.' });
   }
-  if (!cleanUser || !rawPass || rawPass.length > MAX_PASSWORD_LENGTH) {
+  if (!cleanUser || !rawPass.trim() || rawPass.length > MAX_PASSWORD_LENGTH) {
     adminLoginIpLimiter.hit(ip);
     if (userKey) adminLoginUserLimiter.hit(userKey);
     return res.status(401).json({ error: 'Invalid admin credentials' });
@@ -3336,13 +3360,13 @@ app.post('/api/admin/login', (req, res) => {
   let authorizedUser: string | null = null;
   let adminTokenVersion = 0;
   if (envPass) {
-    if (safeStringEqual(userKey, envUser.toLowerCase()) && safeStringEqual(rawPass, envPass)) {
+    if (matchesPrimaryAdminLoginId(userKey, envUser) && matchesAdminSecret(rawPass, envPass)) {
       authorizedUser = envUser;
     }
   } else if (db.primaryAdmin) {
     if (
-      safeStringEqual(userKey, db.primaryAdmin.username.toLowerCase()) &&
-      verifyPassword(rawPass, db.primaryAdmin.passwordHash)
+      matchesPrimaryAdminLoginId(userKey, db.primaryAdmin.username) &&
+      matchesAdminPasswordHash(rawPass, db.primaryAdmin.passwordHash)
     ) {
       authorizedUser = db.primaryAdmin.username;
     }
@@ -3350,7 +3374,7 @@ app.post('/api/admin/login', (req, res) => {
 
   if (!authorizedUser) {
     const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), userKey));
-    if (sub && verifyPassword(rawPass, sub.passwordHash)) {
+    if (sub && matchesAdminPasswordHash(rawPass, sub.passwordHash)) {
       authorizedUser = sub.username;
       adminTokenVersion = Number(sub.tokenVersion) || 0;
     }
