@@ -8,7 +8,10 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import {
+  createRateLimiter,
   hashPassword,
+  isPrivateOrLoopbackIp,
+  MAX_PASSWORD_LENGTH,
   nowTimestamp,
   safeStringEqual,
   signSessionToken,
@@ -106,6 +109,13 @@ import {
   verifyEmailOtpChallenge,
   type EmailOtpPurpose,
 } from './server/emailOtp.ts';
+import {
+  createOxaPayInvoice,
+  getOxaPayPaymentInfo,
+  resolveOxaPayMerchantKey,
+  testOxaPayMerchantKey,
+  verifyOxaPayWebhookHmac,
+} from './server/oxapay.ts';
 
 dotenv.config();
 
@@ -139,13 +149,74 @@ function getFirebaseAdminVerifier() {
   return getFirebaseAdminAuth(adminApp);
 }
 
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '15mb' }));
+
+// Global HTTP security headers (iframe-safe: intentionally omits X-Frame-Options)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (req.secure || proto.split(',').some((p) => p.trim() === 'https')) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
+// Prevent proxies/browsers from caching authenticated API & reseller responses
+app.use(['/api', '/v1'], (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
+app.use(
+  express.json({
+    limit: '15mb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  }),
+);
+
+// Catch malformed JSON payloads cleanly without exposing Express stack traces
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request payload' });
+  }
+  if (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400) {
+    return res.status(400).json({ error: 'Invalid JSON request payload' });
+  }
+  return next(err);
+});
 
 // Fast zero-dependency health endpoint for Railway / Cloud Run probes
 app.get('/health', (_req, res) => {
   res.status(200).json({ ok: true, status: 'ready' });
 });
+
+// Sliding-window abuse & brute-force rate limiters
+const userLoginIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 20 });
+const userLoginEmailLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 8 });
+const registerIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 10 });
+const otpVerifyIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 15 });
+const resetPasswordIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 10 });
+const passwordChangeUserLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 10 });
+const redeemUserLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 10 });
+const redeemIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 25 });
+const depositCreateUserLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 15 });
+const oxapayInvoiceUserLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 10 });
+const adminLoginIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 8 });
+const adminLoginUserLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxHits: 8 });
+
+function getClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
 
 // ============================================================
 // AUTH, SECURE COOKIE & CSRF HELPERS
@@ -293,16 +364,73 @@ function getRequestUser(req: express.Request): ServerUser | null {
   if (!payload) return null;
   const db = getDb();
   if (payload.role === 'user' && payload.userId) {
-    return db.users.find((u) => u.id === payload.userId) || null;
+    const user = db.users.find((u) => u.id === payload.userId) || null;
+    if (!user) return null;
+    const expectedVer = Number(user.tokenVersion) || 0;
+    if ((payload.ver ?? 0) !== expectedVer) return null;
+    return user;
   }
   return null;
+}
+
+function getPrimaryAdminUsername(): string | null {
+  const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+  if (envPass) {
+    return (process.env.ADMIN_USERNAME || 'aroy327154@gmail.com').trim();
+  }
+  const db = getDb();
+  return db.primaryAdmin?.username?.trim() || null;
+}
+
+function isPrimaryAdminUsername(username: string): boolean {
+  const primary = getPrimaryAdminUsername();
+  if (!primary) return false;
+  return safeStringEqual(username.trim().toLowerCase(), primary.toLowerCase());
 }
 
 function getRequestAdmin(req: express.Request): string | null {
   const token = extractAdminToken(req);
   const payload = verifySessionToken(token);
   if (!payload || payload.role !== 'admin' || !payload.adminUsername) return null;
-  return payload.adminUsername;
+  const uname = payload.adminUsername.trim();
+  if (isPrimaryAdminUsername(uname)) {
+    return uname;
+  }
+  const db = getDb();
+  const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), uname.toLowerCase()));
+  if (!sub) return null;
+  const expectedVer = Number(sub.tokenVersion) || 0;
+  if ((payload.ver ?? 0) !== expectedVer) return null;
+  return sub.username;
+}
+
+type AdminPermissionKey =
+  | 'primary_only'
+  | 'p_add_stock'
+  | 'p_manage_stock'
+  | 'p_stats'
+  | 'p_bal'
+  | 'p_settings';
+
+function requireAdminPermission(
+  req: express.Request,
+  res: express.Response,
+  perm: AdminPermissionKey,
+): string | null {
+  const adminUsername = requireAdmin(req, res);
+  if (!adminUsername) return null;
+  if (isPrimaryAdminUsername(adminUsername)) return adminUsername;
+  if (perm === 'primary_only') {
+    res.status(403).json({ error: 'Only the primary store owner can manage admin accounts.' });
+    return null;
+  }
+  const db = getDb();
+  const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), adminUsername.toLowerCase()));
+  if (!sub || !sub[perm]) {
+    res.status(403).json({ error: 'You do not have permission for this admin action.' });
+    return null;
+  }
+  return adminUsername;
 }
 
 function requireUser(req: express.Request, res: express.Response): ServerUser | null {
@@ -478,6 +606,13 @@ app.post('/api/auth/otp/send', async (req, res) => {
 });
 
 app.post('/api/auth/otp/verify', (req, res) => {
+  const ipCheck = otpVerifyIpLimiter.hit(getClientIp(req));
+  if (!ipCheck.allowed) {
+    return res.status(429).json({
+      error: 'Too many OTP verification attempts. Please wait a few minutes.',
+      retryAfterSec: ipCheck.retryAfterSec,
+    });
+  }
   const { email, purpose, otp } = (req.body || {}) as {
     email?: string;
     purpose?: EmailOtpPurpose;
@@ -507,6 +642,13 @@ app.post('/api/auth/otp/verify', (req, res) => {
 });
 
 app.post('/api/auth/register', (req, res) => {
+  const ipCheck = registerIpLimiter.hit(getClientIp(req));
+  if (!ipCheck.allowed) {
+    return res.status(429).json({
+      error: 'Too many registration attempts from this network. Please wait a few minutes.',
+      retryAfterSec: ipCheck.retryAfterSec,
+    });
+  }
   const { name, email, password, otp } = (req.body || {}) as {
     name?: string;
     email?: string;
@@ -514,14 +656,14 @@ app.post('/api/auth/register', (req, res) => {
     otp?: string;
   };
   const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanName = String(name || '').trim();
+  const cleanName = String(name || '').trim().slice(0, 80);
   const rawPass = String(password || '');
 
   if (!isValidEmailAddress(cleanEmail)) {
     return res.status(400).json({ error: 'Valid Gmail / email address is required' });
   }
-  if (rawPass.length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (rawPass.length < 6 || rawPass.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `Password must be between 6 and ${MAX_PASSWORD_LENGTH} characters` });
   }
 
   const db = getDb();
@@ -542,13 +684,19 @@ app.post('/api/auth/register', (req, res) => {
     }
   }
 
+  let nextId = Math.floor(100000 + Math.random() * 899999);
+  while (db.users.some((u) => u.id === nextId)) {
+    nextId = Math.floor(100000 + Math.random() * 899999);
+  }
+
   const newUser: ServerUser = {
-    id: Math.floor(100000 + Math.random() * 899999),
+    id: nextId,
     name: cleanName || cleanEmail.split('@')[0],
-    username: cleanEmail.split('@')[0].replace(/[^a-z0-9_]/gi, ''),
+    username: cleanEmail.split('@')[0].replace(/[^a-z0-9_]/gi, '').slice(0, 40) || 'user',
     email: cleanEmail,
     passwordHash: hashPassword(rawPass),
     emailVerified: Boolean(emailOtpCfg.requireOnRegister),
+    tokenVersion: 1,
     balance: 0,
     deposited: 0,
     joined: new Date().toISOString().slice(0, 10),
@@ -559,12 +707,19 @@ app.post('/api/auth/register', (req, res) => {
   db.users.unshift(newUser);
   saveDb();
 
-  const token = signSessionToken({ role: 'user', userId: newUser.id });
+  const token = signSessionToken({ role: 'user', userId: newUser.id, ver: newUser.tokenVersion });
   setSessionCookie(req, res, USER_SESSION_COOKIE, token);
   return res.status(201).json({ token, state: getPublicUserPayload(newUser) });
 });
 
 app.post('/api/auth/forgot-password/reset', (req, res) => {
+  const ipCheck = resetPasswordIpLimiter.hit(getClientIp(req));
+  if (!ipCheck.allowed) {
+    return res.status(429).json({
+      error: 'Too many password reset attempts. Please wait a few minutes.',
+      retryAfterSec: ipCheck.retryAfterSec,
+    });
+  }
   const { email, otp, newPassword } = (req.body || {}) as {
     email?: string;
     otp?: string;
@@ -583,8 +738,8 @@ app.post('/api/auth/forgot-password/reset', (req, res) => {
   if (!isValidEmailAddress(cleanEmail)) {
     return res.status(400).json({ error: 'Valid Gmail / email address is required' });
   }
-  if (rawPass.length < 6) {
-    return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  if (rawPass.length < 6 || rawPass.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `New password must be between 6 and ${MAX_PASSWORD_LENGTH} characters` });
   }
 
   const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
@@ -607,28 +762,52 @@ app.post('/api/auth/forgot-password/reset', (req, res) => {
 
   user.passwordHash = hashPassword(rawPass);
   user.emailVerified = true;
+  // Invalidate all older sessions/tokens on password reset
+  user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
   saveDb();
 
-  const token = signSessionToken({ role: 'user', userId: user.id });
+  const token = signSessionToken({ role: 'user', userId: user.id, ver: user.tokenVersion });
   setSessionCookie(req, res, USER_SESSION_COOKIE, token);
   return res.json({ ok: true, token, state: getPublicUserPayload(user) });
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body as { email?: string; password?: string };
+  const clientIp = getClientIp(req);
+  const ipCheck = userLoginIpLimiter.check(clientIp);
+  if (!ipCheck.allowed) {
+    return res.status(429).json({
+      error: 'Too many failed login attempts. Please wait a few minutes and try again.',
+      retryAfterSec: ipCheck.retryAfterSec,
+    });
+  }
+
+  const { email, password } = (req.body || {}) as { email?: string; password?: string };
   const cleanEmail = String(email || '').trim().toLowerCase();
   const rawPass = String(password || '');
+
+  if (cleanEmail) {
+    const emailCheck = userLoginEmailLimiter.check(cleanEmail);
+    if (!emailCheck.allowed) {
+      return res.status(429).json({
+        error: 'Too many failed login attempts for this account. Please wait a few minutes.',
+        retryAfterSec: emailCheck.retryAfterSec,
+      });
+    }
+  }
 
   const db = getDb();
   const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
   if (!user || !verifyPassword(rawPass, user.passwordHash)) {
+    userLoginIpLimiter.hit(clientIp);
+    if (cleanEmail) userLoginEmailLimiter.hit(cleanEmail);
     return res.status(401).json({ error: 'Invalid email or password' });
   }
   if (user.banned) {
     return res.status(403).json({ error: 'This account has been suspended. Contact support.' });
   }
 
-  const token = signSessionToken({ role: 'user', userId: user.id });
+  if (cleanEmail) userLoginEmailLimiter.reset(cleanEmail);
+  const token = signSessionToken({ role: 'user', userId: user.id, ver: Number(user.tokenVersion) || 0 });
   setSessionCookie(req, res, USER_SESSION_COOKIE, token);
   return res.json({ token, state: getPublicUserPayload(user) });
 });
@@ -698,7 +877,7 @@ app.post('/api/auth/google', async (req, res) => {
       saveDb();
     }
 
-    const token = signSessionToken({ role: 'user', userId: user.id });
+    const token = signSessionToken({ role: 'user', userId: user.id, ver: Number(user.tokenVersion) || 0 });
     setSessionCookie(req, res, USER_SESSION_COOKIE, token);
     return res.status(isNewUser ? 201 : 200).json({
       token,
@@ -844,7 +1023,12 @@ app.put('/api/account/password', (req, res) => {
   const user = requireUser(req, res);
   if (!user) return;
 
-  const { oldPassword, newPassword, confirmPassword } = req.body as {
+  const limitCheck = passwordChangeUserLimiter.hit(String(user.id));
+  if (!limitCheck.allowed) {
+    return res.status(429).json({ error: 'Too many password update attempts. Please wait a few minutes.' });
+  }
+
+  const { oldPassword, newPassword, confirmPassword } = (req.body || {}) as {
     oldPassword?: string;
     newPassword?: string;
     confirmPassword?: string;
@@ -855,17 +1039,21 @@ app.put('/api/account/password', (req, res) => {
       return res.status(400).json({ error: 'Old password is incorrect' });
     }
   }
-  if (!newPassword || String(newPassword).length < 6) {
-    return res.status(400).json({ error: 'New password must be at least 6 characters' });
+  if (!newPassword || String(newPassword).length < 6 || String(newPassword).length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `New password must be between 6 and ${MAX_PASSWORD_LENGTH} characters` });
   }
   if (newPassword !== confirmPassword) {
     return res.status(400).json({ error: 'New password and confirm password do not match' });
   }
 
   user.passwordHash = hashPassword(String(newPassword));
+  // Revoke all other active sessions for this user and refresh current session cookie/token
+  user.tokenVersion = (Number(user.tokenVersion) || 0) + 1;
   saveDb();
 
-  return res.json({ ok: true, user: sanitizeUser(user) });
+  const freshToken = signSessionToken({ role: 'user', userId: user.id, ver: user.tokenVersion });
+  setSessionCookie(req, res, USER_SESSION_COOKIE, freshToken);
+  return res.json({ ok: true, token: freshToken, user: sanitizeUser(user) });
 });
 
 // ============================================================
@@ -945,7 +1133,7 @@ function refundOrderOnce(order: ServerOrder, user: ServerUser | undefined): bool
 
 function creditDepositOnce(
   dep: ServerDeposit,
-  verifiedBy: 'imap' | 'bharatpe' | 'admin',
+  verifiedBy: 'imap' | 'bharatpe' | 'admin' | 'oxapay',
   opts?: {
     matchedEmailUid?: number;
     matchedEmailMessageId?: string;
@@ -2427,6 +2615,9 @@ app.post('/api/deposits', async (req, res) => {
   if (rejectIfMaintenance(req, res)) return;
   const user = requireVerifiedUser(req, res);
   if (!user) return;
+  if (!depositCreateUserLimiter.hit(String(user.id)).allowed) {
+    return res.status(429).json({ error: 'Too many deposit submissions. Please wait a few minutes and try again.' });
+  }
 
   const { method, amount, utr, screenshot } = req.body as {
     method?: string;
@@ -2624,8 +2815,9 @@ async function handleVerifyDepositRequest(req: express.Request, res: express.Res
   const mLower = dep.method.toLowerCase();
   const isFampay = mLower.includes('fampay');
   const isBharatpe = mLower.includes('bharatpe');
+  const isOxaPay = Boolean(dep.oxapayTrackId) || mLower === 'crypto' || mLower.includes('oxapay');
 
-  if (!isFampay && !isBharatpe) {
+  if (!isFampay && !isBharatpe && !isOxaPay) {
     return res.status(400).json({
       error: 'UPI Manual & USDT deposits are verified manually by our admin team.',
     });
@@ -2642,6 +2834,12 @@ async function handleVerifyDepositRequest(req: express.Request, res: express.Res
   ) {
     return res.status(400).json({
       error: 'BharatPe automatic verification is currently paused. Admin will review your deposit shortly.',
+    });
+  }
+  const oxaMerchantKey = resolveOxaPayMerchantKey(db.payments.oxapayMerchantKey);
+  if (isOxaPay && (!oxaMerchantKey || !dep.oxapayTrackId)) {
+    return res.status(400).json({
+      error: 'Crypto auto-verification is unavailable for this deposit. Contact support if already paid.',
     });
   }
 
@@ -2661,7 +2859,38 @@ async function handleVerifyDepositRequest(req: express.Request, res: express.Res
   inFlightDepositLocks.add(dep.id);
   inFlightUtrLocks.add(canonUtr);
   try {
-    if (isFampay) {
+    if (isOxaPay && dep.oxapayTrackId) {
+      const check = await getOxaPayPaymentInfo(oxaMerchantKey, dep.oxapayTrackId);
+      if (!check.ok) {
+        return res.status(502).json({ error: check.error });
+      }
+      dep.oxapayStatus = check.status;
+      if (check.isPaid && dep.status === 'pending') {
+        const credited = creditDepositOnce(dep, 'oxapay', {
+          extraUtrs: [check.txHash || ''],
+        });
+        return res.json({
+          verified: credited,
+          oxapayStatus: check.status,
+          deposit: sanitizeDepositForUser(dep),
+          state: getPublicUserPayload(user),
+        });
+      }
+      if (check.isTerminalFailed && dep.status === 'pending') {
+        dep.status = 'rejected';
+        saveDb();
+        broadcastUserState(dep.userId);
+        broadcastAdminUpdate();
+      } else {
+        saveDb();
+      }
+      return res.json({
+        verified: false,
+        oxapayStatus: check.status,
+        deposit: sanitizeDepositForUser(dep),
+        state: getPublicUserPayload(user),
+      });
+    } else if (isFampay) {
       const excludeUids = new Set<number>(Array.isArray(db.usedEmailUids) ? db.usedEmailUids : []);
       const excludeMsgIds = new Set<string>(
         Array.isArray(db.usedEmailMessageIds) ? db.usedEmailMessageIds : [],
@@ -2737,13 +2966,184 @@ async function handleVerifyDepositRequest(req: express.Request, res: express.Res
 app.post('/api/deposits/:id/verify-imap', handleVerifyDepositRequest);
 app.post('/api/deposits/:id/verify', handleVerifyDepositRequest);
 
+function getPublicHttpsBaseUrl(req: express.Request): string {
+  const envUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (/^https:\/\//i.test(envUrl)) return envUrl;
+  const fwdHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (!fwdHost || !/^[a-z0-9.-]+(:\d{1,5})?$/i.test(fwdHost)) return '';
+  const hostOnly = fwdHost.replace(/:\d+$/, '').toLowerCase();
+  if (
+    hostOnly === 'localhost' ||
+    hostOnly.endsWith('.local') ||
+    hostOnly.endsWith('.internal') ||
+    isPrivateOrLoopbackIp(hostOnly)
+  ) {
+    return '';
+  }
+  if (fwdProto === 'https' || req.secure) {
+    return `https://${fwdHost}`;
+  }
+  return '';
+}
+
+app.post('/api/payments/oxapay/invoice', async (req, res) => {
+  if (rejectIfMaintenance(req, res)) return;
+  const user = requireVerifiedUser(req, res);
+  if (!user) return;
+  if (!oxapayInvoiceUserLimiter.hit(String(user.id)).allowed) {
+    return res.status(429).json({ error: 'Too many crypto invoice requests. Please wait a few minutes and try again.' });
+  }
+
+  const db = getDb();
+  const p = db.payments;
+  if (!p.oxapayEnabled) {
+    return res.status(400).json({ error: 'Crypto payment method is currently disabled.' });
+  }
+  const merchantKey = resolveOxaPayMerchantKey(p.oxapayMerchantKey);
+  if (!merchantKey) {
+    return res.status(503).json({
+      error: 'Crypto gateway is not configured yet. Please contact support or try another payment method.',
+    });
+  }
+
+  const numAmount = Number((req.body as { amount?: number })?.amount);
+  const minAmt = Number(p.oxapayMin) || 100;
+  const maxAmt = Number(p.oxapayMax) || 500000;
+  if (!Number.isFinite(numAmount) || numAmount < minAmt) {
+    return res.status(400).json({
+      error: `Minimum deposit for Crypto is ₹${minAmt.toLocaleString('en-IN')}`,
+    });
+  }
+  if (numAmount > maxAmt) {
+    return res.status(400).json({
+      error: `Maximum deposit for Crypto is ₹${maxAmt.toLocaleString('en-IN')}`,
+    });
+  }
+
+  const rate = Math.max(1, Number(db.settings.usdtRate) || 92);
+  const amountUsd = Math.max(0.1, Number((numAmount / rate).toFixed(2)));
+  const nextId = db.deposits.reduce((m, d) => Math.max(m, d.id), 0) + 1;
+  const orderId = `ATS-DEP-${nextId}-${Date.now().toString(36).toUpperCase()}`;
+
+  const publicBase = getPublicHttpsBaseUrl(req);
+  const callbackUrl = publicBase ? `${publicBase}/api/webhooks/oxapay` : undefined;
+  const returnUrl = publicBase ? `${publicBase}/` : undefined;
+
+  const invoice = await createOxaPayInvoice({
+    merchantApiKey: merchantKey,
+    amountUsd,
+    currency: 'USD',
+    lifetime: Number(p.oxapayLifetime) || 60,
+    feePaidByPayer: p.oxapayFeePaidByPayer !== false,
+    underPaidCoverage: Number(p.oxapayUnderPaidCoverage ?? 2.5),
+    callbackUrl,
+    returnUrl,
+    email: user.email,
+    orderId,
+    description: `AadityaTg.Store Wallet Top-up (₹${numAmount.toLocaleString('en-IN')})`,
+    sandbox: Boolean(p.oxapaySandbox),
+  });
+
+  if (!invoice.ok) {
+    return res.status(502).json({ error: invoice.error });
+  }
+
+  const deposit: ServerDeposit = {
+    id: nextId,
+    userId: user.id,
+    amount: Math.round(numAmount * 100) / 100,
+    method: 'Crypto',
+    utr: `OXA-${invoice.trackId}`,
+    invoiceId: orderId,
+    status: 'pending',
+    date: nowTimestamp(),
+    oxapayTrackId: invoice.trackId,
+    oxapayPaymentUrl: invoice.paymentUrl,
+    oxapayUsdAmount: amountUsd,
+    oxapayStatus: 'waiting',
+  };
+  db.deposits.unshift(deposit);
+  saveDb();
+  broadcastAdminUpdate();
+
+  return res.status(201).json({
+    deposit: sanitizeDepositForUser(deposit),
+    trackId: invoice.trackId,
+    paymentUrl: invoice.paymentUrl,
+    amountUsd,
+    amountInr: deposit.amount,
+    rate,
+    state: getPublicUserPayload(user),
+  });
+});
+
+app.post('/api/webhooks/oxapay', (req, res) => {
+  const db = getDb();
+  const merchantKey = resolveOxaPayMerchantKey(db.payments.oxapayMerchantKey);
+  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+  const hmacHeader = String(req.headers['hmac'] || '');
+
+  if (!merchantKey || !rawBody || !verifyOxaPayWebhookHmac(rawBody, hmacHeader, merchantKey)) {
+    return res.status(403).type('text/plain').send('invalid signature');
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const trackId = String(body.track_id || body.trackId || '').trim();
+  const orderId = String(body.order_id || body.orderId || '').trim();
+  const status = String(body.status || '').trim().toLowerCase();
+  const txs = Array.isArray(body.txs) ? (body.txs as Record<string, unknown>[]) : [];
+  const txHash = String(body.tx_hash || body.txID || txs[0]?.tx_hash || txs[0]?.txID || '').trim();
+
+  const dep = db.deposits.find(
+    (d) =>
+      !d.isRedeem &&
+      ((trackId && d.oxapayTrackId === trackId) || (orderId && d.invoiceId === orderId)),
+  );
+
+  if (dep && dep.status === 'pending') {
+    const canonUtr = normalizeUtr(dep.utr);
+    if (!inFlightDepositLocks.has(dep.id) && !inFlightUtrLocks.has(canonUtr)) {
+      inFlightDepositLocks.add(dep.id);
+      inFlightUtrLocks.add(canonUtr);
+      try {
+        dep.oxapayStatus = status || dep.oxapayStatus;
+        if (status === 'paid' || status === 'manual_accept') {
+          creditDepositOnce(dep, 'oxapay', {
+            extraUtrs: txHash ? [txHash] : [],
+          });
+        } else if (status === 'expired' || status === 'failed' || status === 'canceled' || status === 'cancelled') {
+          dep.status = 'rejected';
+          saveDb();
+          broadcastUserState(dep.userId);
+          broadcastAdminUpdate();
+        } else {
+          saveDb();
+          broadcastUserState(dep.userId);
+        }
+      } finally {
+        inFlightDepositLocks.delete(dep.id);
+        inFlightUtrLocks.delete(canonUtr);
+      }
+    }
+  }
+
+  return res.status(200).type('text/plain').send('ok');
+});
+
 app.post('/api/redeem', (req, res) => {
   if (rejectIfMaintenance(req, res)) return;
   const user = requireVerifiedUser(req, res);
   if (!user) return;
+  const ip = getClientIp(req);
+  if (!redeemUserLimiter.hit(String(user.id)).allowed || !redeemIpLimiter.hit(ip).allowed) {
+    return res.status(429).json({ error: 'Too many redeem attempts. Please wait a few minutes and try again.' });
+  }
 
   const code = String((req.body as { code?: string }).code || '').trim().toUpperCase();
-  if (!code) return res.status(400).json({ error: 'Enter a redeem code' });
+  if (!code || code.length > 64) return res.status(400).json({ error: 'Enter a valid redeem code' });
 
   const db = getDb();
   const found = db.redeem.find((r) => r.code.toUpperCase() === code);
@@ -2897,47 +3297,51 @@ app.post('/api/admin/claim', (req, res) => {
   const { username, password } = req.body as { username?: string; password?: string };
   const cleanUser = String(username || '').trim();
   const rawPass = String(password || '');
-  if (!cleanUser || rawPass.length < 6) {
-    return res.status(400).json({ error: 'Username and password (min 6 chars) are required' });
+  if (!cleanUser || rawPass.length < 6 || rawPass.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `Username and password (6–${MAX_PASSWORD_LENGTH} chars) are required` });
   }
 
   const db = getDb();
   db.primaryAdmin = { username: cleanUser, passwordHash: hashPassword(rawPass) };
   saveDb();
 
-  const token = signSessionToken({ role: 'admin', adminUsername: cleanUser });
+  const token = signSessionToken({ role: 'admin', adminUsername: cleanUser, ver: 0 });
   setSessionCookie(req, res, ADMIN_SESSION_COOKIE, token);
   return res.status(201).json({ token, adminUsername: cleanUser, data: getAdminPayload() });
 });
 
-const adminLoginAttempts = new Map<string, { count: number; resetAt: number }>();
-
 app.post('/api/admin/login', (req, res) => {
-  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
-    .split(',')[0]
-    .trim();
-  const now = Date.now();
-  const attempt = adminLoginAttempts.get(ip);
-  if (attempt && now < attempt.resetAt && attempt.count >= 10) {
-    return res.status(429).json({ error: 'Too many failed login attempts. Please wait a few minutes and try again.' });
-  }
-
+  const ip = getClientIp(req);
   const { username, password } = req.body as { username?: string; password?: string };
   const cleanUser = String(username || '').trim();
+  const userKey = cleanUser.toLowerCase();
   const rawPass = String(password || '');
+
+  if (
+    !adminLoginIpLimiter.check(ip).allowed ||
+    (userKey && !adminLoginUserLimiter.check(userKey).allowed)
+  ) {
+    return res.status(429).json({ error: 'Too many failed login attempts. Please wait a few minutes and try again.' });
+  }
+  if (!cleanUser || !rawPass || rawPass.length > MAX_PASSWORD_LENGTH) {
+    adminLoginIpLimiter.hit(ip);
+    if (userKey) adminLoginUserLimiter.hit(userKey);
+    return res.status(401).json({ error: 'Invalid admin credentials' });
+  }
 
   const envPass = (process.env.ADMIN_PASSCODE || '').trim();
   const envUser = (process.env.ADMIN_USERNAME || 'aroy327154@gmail.com').trim();
   const db = getDb();
 
   let authorizedUser: string | null = null;
+  let adminTokenVersion = 0;
   if (envPass) {
-    if (safeStringEqual(cleanUser.toLowerCase(), envUser.toLowerCase()) && safeStringEqual(rawPass, envPass)) {
+    if (safeStringEqual(userKey, envUser.toLowerCase()) && safeStringEqual(rawPass, envPass)) {
       authorizedUser = envUser;
     }
   } else if (db.primaryAdmin) {
     if (
-      safeStringEqual(cleanUser.toLowerCase(), db.primaryAdmin.username.toLowerCase()) &&
+      safeStringEqual(userKey, db.primaryAdmin.username.toLowerCase()) &&
       verifyPassword(rawPass, db.primaryAdmin.passwordHash)
     ) {
       authorizedUser = db.primaryAdmin.username;
@@ -2945,24 +3349,22 @@ app.post('/api/admin/login', (req, res) => {
   }
 
   if (!authorizedUser) {
-    const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), cleanUser.toLowerCase()));
+    const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), userKey));
     if (sub && verifyPassword(rawPass, sub.passwordHash)) {
       authorizedUser = sub.username;
+      adminTokenVersion = Number(sub.tokenVersion) || 0;
     }
   }
 
   if (!authorizedUser) {
-    const windowMs = 15 * 60 * 1000;
-    if (!attempt || now >= attempt.resetAt) {
-      adminLoginAttempts.set(ip, { count: 1, resetAt: now + windowMs });
-    } else {
-      attempt.count += 1;
-    }
+    adminLoginIpLimiter.hit(ip);
+    if (userKey) adminLoginUserLimiter.hit(userKey);
     return res.status(401).json({ error: 'Invalid admin credentials' });
   }
 
-  adminLoginAttempts.delete(ip);
-  const token = signSessionToken({ role: 'admin', adminUsername: authorizedUser });
+  adminLoginIpLimiter.reset(ip);
+  if (userKey) adminLoginUserLimiter.reset(userKey);
+  const token = signSessionToken({ role: 'admin', adminUsername: authorizedUser, ver: adminTokenVersion });
   setSessionCookie(req, res, ADMIN_SESSION_COOKIE, token);
   return res.json({ token, adminUsername: authorizedUser, data: getAdminPayload() });
 });
@@ -2974,7 +3376,7 @@ app.get('/api/admin/state', (req, res) => {
 });
 
 app.post('/api/admin/view-as/:userId', (req, res) => {
-  const admin = requireAdmin(req, res);
+  const admin = requireAdminPermission(req, res, 'p_bal');
   if (!admin) return;
   const db = getDb();
   const target = db.users.find((u) => u.id === Number(req.params.userId));
@@ -2983,7 +3385,7 @@ app.post('/api/admin/view-as/:userId', (req, res) => {
 });
 
 app.put('/api/admin/users/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const u = db.users.find((x) => x.id === Number(req.params.id));
   if (!u) return res.status(404).json({ error: 'User not found' });
@@ -2998,12 +3400,28 @@ app.put('/api/admin/users/:id', (req, res) => {
     frozen?: boolean;
   };
 
-  if (typeof name === 'string') u.name = name.trim();
-  if (typeof username === 'string') u.username = username.trim();
-  if (typeof email === 'string' && email.includes('@')) u.email = email.trim().toLowerCase();
-  if (typeof password === 'string' && password.length >= 6) u.passwordHash = hashPassword(password);
-  if (typeof balance === 'number' && !Number.isNaN(balance)) u.balance = Math.max(0, Number(balance.toFixed(2)));
-  if (typeof banned === 'boolean') u.banned = banned;
+  if (typeof name === 'string') u.name = name.trim().slice(0, 80);
+  if (typeof username === 'string') u.username = username.trim().slice(0, 50);
+  if (typeof email === 'string' && email.includes('@')) u.email = email.trim().toLowerCase().slice(0, 120);
+  if (typeof password === 'string' && password.length > 0) {
+    if (password.length < 6 || password.length > MAX_PASSWORD_LENGTH) {
+      return res.status(400).json({ error: `Password must be 6–${MAX_PASSWORD_LENGTH} characters` });
+    }
+    u.passwordHash = hashPassword(password);
+    u.tokenVersion = (Number(u.tokenVersion) || 0) + 1;
+  }
+  if (typeof balance === 'number') {
+    if (!Number.isFinite(balance) || balance < 0 || balance > 100_000_000) {
+      return res.status(400).json({ error: 'Balance must be a finite number between ₹0 and ₹10,00,00,000' });
+    }
+    u.balance = Number(balance.toFixed(2));
+  }
+  if (typeof banned === 'boolean') {
+    u.banned = banned;
+    if (banned) {
+      u.tokenVersion = (Number(u.tokenVersion) || 0) + 1;
+    }
+  }
   if (typeof frozen === 'boolean') u.frozen = frozen;
 
   saveDb();
@@ -3011,16 +3429,37 @@ app.put('/api/admin/users/:id', (req, res) => {
 });
 
 app.post('/api/admin/users/:id/balance', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const u = db.users.find((x) => x.id === Number(req.params.id));
   if (!u) return res.status(404).json({ error: 'User not found' });
 
   const expr = String((req.body as { expr?: string }).expr || '').trim();
-  if (expr.startsWith('+')) u.balance += parseFloat(expr.slice(1)) || 0;
-  else if (expr.startsWith('-')) u.balance = Math.max(0, u.balance - (parseFloat(expr.slice(1)) || 0));
-  else u.balance = Math.max(0, parseFloat(expr) || 0);
-  u.balance = Number(u.balance.toFixed(2));
+  const MAX_BALANCE = 100_000_000;
+  let nextBal: number;
+  if (expr.startsWith('+')) {
+    const delta = Number(expr.slice(1));
+    if (!Number.isFinite(delta) || delta < 0 || delta > MAX_BALANCE) {
+      return res.status(400).json({ error: 'Invalid balance adjustment amount' });
+    }
+    nextBal = u.balance + delta;
+  } else if (expr.startsWith('-')) {
+    const delta = Number(expr.slice(1));
+    if (!Number.isFinite(delta) || delta < 0 || delta > MAX_BALANCE) {
+      return res.status(400).json({ error: 'Invalid balance adjustment amount' });
+    }
+    nextBal = Math.max(0, u.balance - delta);
+  } else {
+    const direct = Number(expr);
+    if (!Number.isFinite(direct) || direct < 0 || direct > MAX_BALANCE) {
+      return res.status(400).json({ error: 'Invalid balance value' });
+    }
+    nextBal = direct;
+  }
+  if (!Number.isFinite(nextBal) || nextBal > MAX_BALANCE) {
+    return res.status(400).json({ error: 'Resulting balance exceeds maximum allowed limit' });
+  }
+  u.balance = Number(Math.max(0, nextBal).toFixed(2));
   saveDb();
   res.json({ data: getAdminPayload() });
 });
@@ -3028,7 +3467,7 @@ app.post('/api/admin/users/:id/balance', (req, res) => {
 // Admin: Set as Reseller & Manage Per-Service Margin Removal / Manual Discounts (Zero-Loss Safe)
 // NOTE: Setting a user as Reseller does NOT auto-generate an API key — user gets Reseller Unlocked & clicks Generate API Key.
 app.put('/api/admin/users/:id/benefits', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const u = db.users.find((x) => x.id === Number(req.params.id));
   if (!u) return res.status(404).json({ error: 'User not found' });
@@ -3093,7 +3532,7 @@ app.put('/api/admin/users/:id/benefits', (req, res) => {
 });
 
 app.post('/api/admin/deposits/:id/approve', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const dep = db.deposits.find((d) => d.id === Number(req.params.id));
   if (!dep || dep.status !== 'pending') return res.status(400).json({ error: 'Deposit is not pending' });
@@ -3113,7 +3552,7 @@ app.post('/api/admin/deposits/:id/approve', (req, res) => {
 });
 
 app.post('/api/admin/deposits/:id/reject', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const dep = db.deposits.find((d) => d.id === Number(req.params.id));
   if (!dep || dep.status !== 'pending') return res.status(400).json({ error: 'Deposit is not pending' });
@@ -3123,7 +3562,7 @@ app.post('/api/admin/deposits/:id/reject', (req, res) => {
 });
 
 app.put('/api/admin/orders/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const order = db.orders.find((o) => o.id === req.params.id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
@@ -3150,7 +3589,7 @@ app.put('/api/admin/orders/:id', (req, res) => {
 });
 
 app.delete('/api/admin/orders/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   db.orders = db.orders.filter((o) => o.id !== req.params.id);
   saveDb();
@@ -3158,12 +3597,16 @@ app.delete('/api/admin/orders/:id', (req, res) => {
 });
 
 app.post('/api/admin/stock', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_add_stock')) return;
   const db = getDb();
   const { phone, country, year, cat, price, twofa, origin, isPremium, spamBlocked } = req.body as Record<
     string,
     string | number | boolean | undefined
   >;
+  const safePrice = Number(price);
+  if (!Number.isFinite(safePrice) || safePrice < 0 || safePrice > 10_000_000) {
+    return res.status(400).json({ error: 'Valid non-negative price required' });
+  }
   const safeOrigin =
     origin === 'pushing' || origin === 'autoreg' || origin === 'resale' ? origin : undefined;
   db.stock.unshift({
@@ -3172,7 +3615,7 @@ app.post('/api/admin/stock', (req, res) => {
     country: String(country || 'India').trim(),
     year: String(year || '2024').trim(),
     cat: String(cat || 'Good').trim(),
-    price: Number(price) || 0,
+    price: Number(safePrice.toFixed(2)),
     twofa: String(twofa || 'None'),
     available: true,
     ...(safeOrigin ? { origin: safeOrigin } : {}),
@@ -3184,7 +3627,7 @@ app.post('/api/admin/stock', (req, res) => {
 });
 
 app.put('/api/admin/stock/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const item = db.stock.find((s) => s.id === req.params.id);
   if (!item) return res.status(404).json({ error: 'Stock item not found' });
@@ -3196,7 +3639,9 @@ app.put('/api/admin/stock/:id', (req, res) => {
   if (typeof country === 'string' && country.trim()) item.country = country.trim();
   if (typeof year === 'string' && year.trim()) item.year = year.trim();
   if (typeof cat === 'string' && cat.trim()) item.cat = cat.trim();
-  if (typeof price === 'number' && !Number.isNaN(price)) item.price = Math.max(0, price);
+  if (typeof price === 'number' && Number.isFinite(price) && price >= 0 && price <= 10_000_000) {
+    item.price = Number(price.toFixed(2));
+  }
   if (typeof twofa === 'string') item.twofa = twofa;
   if (typeof available === 'boolean') item.available = available;
   if (origin === 'pushing' || origin === 'autoreg' || origin === 'resale') item.origin = origin;
@@ -3207,7 +3652,7 @@ app.put('/api/admin/stock/:id', (req, res) => {
 });
 
 app.post('/api/admin/stock/bulk', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_add_stock')) return;
   const db = getDb();
   const { items } = req.body as {
     items?: {
@@ -3225,10 +3670,15 @@ app.post('/api/admin/stock/bulk', (req, res) => {
   if (!Array.isArray(items) || !items.length) {
     return res.status(400).json({ error: 'Provide at least one stock row' });
   }
+  if (items.length > 500) {
+    return res.status(400).json({ error: 'Maximum 500 stock rows allowed per bulk upload' });
+  }
   let added = 0;
   for (const row of items) {
     const cleanPhone = String(row.phone || '').trim();
     if (!cleanPhone) continue;
+    const rawPrice = Number(row.price);
+    const safePrice = Number.isFinite(rawPrice) && rawPrice >= 0 && rawPrice <= 10_000_000 ? Number(rawPrice.toFixed(2)) : 0;
     const safeOrigin =
       row.origin === 'pushing' || row.origin === 'autoreg' || row.origin === 'resale' ? row.origin : undefined;
     db.stock.unshift({
@@ -3237,7 +3687,7 @@ app.post('/api/admin/stock/bulk', (req, res) => {
       country: String(row.country || 'India').trim(),
       year: String(row.year || '2024').trim(),
       cat: String(row.cat || 'Good').trim(),
-      price: Math.max(0, Number(row.price) || 0),
+      price: safePrice,
       twofa: String(row.twofa || 'None'),
       available: true,
       ...(safeOrigin ? { origin: safeOrigin } : {}),
@@ -3251,7 +3701,7 @@ app.post('/api/admin/stock/bulk', (req, res) => {
 });
 
 app.post('/api/admin/stock/:id/toggle', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const item = db.stock.find((s) => s.id === req.params.id);
   if (item) {
@@ -3262,7 +3712,7 @@ app.post('/api/admin/stock/:id/toggle', (req, res) => {
 });
 
 app.delete('/api/admin/stock/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   db.stock = db.stock.filter((s) => s.id !== req.params.id);
   saveDb();
@@ -3270,7 +3720,7 @@ app.delete('/api/admin/stock/:id', (req, res) => {
 });
 
 app.post('/api/admin/digital', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const { name, desc, price, images } = req.body as {
     name?: string;
@@ -3280,6 +3730,10 @@ app.post('/api/admin/digital', (req, res) => {
   };
   const cleanName = String(name || '').trim();
   if (!cleanName) return res.status(400).json({ error: 'Product name is required' });
+  const safePrice = Number(price);
+  if (!Number.isFinite(safePrice) || safePrice < 0 || safePrice > 10_000_000) {
+    return res.status(400).json({ error: 'Valid non-negative price is required' });
+  }
   const imgCheck = sanitizeProductImages(images);
   if (!imgCheck.ok) return res.status(400).json({ error: imgCheck.error });
   const nextId = db.digital.reduce((m, p) => Math.max(m, p.id), 0) + 1;
@@ -3287,7 +3741,7 @@ app.post('/api/admin/digital', (req, res) => {
     id: nextId,
     name: cleanName,
     desc: String(desc || 'Instant digital delivery').trim(),
-    price: Math.max(0, Number(price) || 0),
+    price: Number(safePrice.toFixed(2)),
     active: true,
     ...(imgCheck.value.length > 0 ? { images: imgCheck.value } : {}),
   });
@@ -3296,7 +3750,7 @@ app.post('/api/admin/digital', (req, res) => {
 });
 
 app.put('/api/admin/digital/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const item = db.digital.find((p) => p.id === Number(req.params.id));
   if (!item) return res.status(404).json({ error: 'Product not found' });
@@ -3309,7 +3763,9 @@ app.put('/api/admin/digital/:id', (req, res) => {
   };
   if (typeof name === 'string' && name.trim()) item.name = name.trim();
   if (typeof desc === 'string') item.desc = desc.trim();
-  if (typeof price === 'number' && !Number.isNaN(price)) item.price = Math.max(0, price);
+  if (typeof price === 'number' && Number.isFinite(price) && price >= 0 && price <= 10_000_000) {
+    item.price = Number(price.toFixed(2));
+  }
   if (typeof active === 'boolean') item.active = active;
   if (images !== undefined) {
     const imgCheck = sanitizeProductImages(images);
@@ -3321,7 +3777,7 @@ app.put('/api/admin/digital/:id', (req, res) => {
 });
 
 app.post('/api/admin/digital/:id/toggle', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const item = db.digital.find((p) => p.id === Number(req.params.id));
   if (item) {
@@ -3332,7 +3788,7 @@ app.post('/api/admin/digital/:id/toggle', (req, res) => {
 });
 
 app.delete('/api/admin/digital/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   db.digital = db.digital.filter((p) => p.id !== Number(req.params.id));
   saveDb();
@@ -3340,21 +3796,28 @@ app.delete('/api/admin/digital/:id', (req, res) => {
 });
 
 app.post('/api/admin/redeem', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const { code, amount, max } = req.body as { code?: string; amount?: number; max?: number };
   const upper = String(code || '').trim().toUpperCase();
-  if (!upper || !Number(amount)) return res.status(400).json({ error: 'Valid code and amount required' });
+  const numAmount = Number(amount);
+  const numMax = Math.floor(Number(max) || 1);
+  if (!upper || upper.length > 64 || !Number.isFinite(numAmount) || numAmount <= 0 || numAmount > 1_000_000) {
+    return res.status(400).json({ error: 'Valid code and positive amount (up to ₹10,00,000) required' });
+  }
+  if (!Number.isFinite(numMax) || numMax < 1 || numMax > 100_000) {
+    return res.status(400).json({ error: 'Max uses must be between 1 and 100,000' });
+  }
   if (db.redeem.some((r) => r.code.toUpperCase() === upper)) {
     return res.status(409).json({ error: 'Redeem code already exists' });
   }
-  db.redeem.unshift({ code: upper, amount: Number(amount), used: 0, max: Math.max(1, Number(max) || 1), active: true, usedBy: [] });
+  db.redeem.unshift({ code: upper, amount: Number(numAmount.toFixed(2)), used: 0, max: numMax, active: true, usedBy: [] });
   saveDb();
   res.json({ data: getAdminPayload() });
 });
 
 app.post('/api/admin/redeem/:code/toggle', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const item = db.redeem.find((r) => r.code === req.params.code);
   if (item) {
@@ -3365,7 +3828,7 @@ app.post('/api/admin/redeem/:code/toggle', (req, res) => {
 });
 
 app.delete('/api/admin/redeem/:code', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   db.redeem = db.redeem.filter((r) => r.code !== req.params.code);
   saveDb();
@@ -3388,7 +3851,7 @@ function sanitizeQrValue(val: unknown): { ok: true; value: string } | { ok: fals
 }
 
 app.put('/api/admin/payments', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const body = req.body as Record<string, unknown>;
 
@@ -3408,6 +3871,9 @@ app.put('/api/admin/payments', (req, res) => {
     'bharatpeEnabled',
     'bharatpeAutoVerify',
     'usdtEnabled',
+    'oxapayEnabled',
+    'oxapayFeePaidByPayer',
+    'oxapaySandbox',
   ] as const;
   const qrFields = ['manualQr', 'fampayQr', 'bharatpeQr', 'usdtQr'] as const;
   const limitPairs = [
@@ -3415,6 +3881,7 @@ app.put('/api/admin/payments', (req, res) => {
     { minKey: 'fampayMin', maxKey: 'fampayMax', label: 'Fampay' },
     { minKey: 'bharatpeMin', maxKey: 'bharatpeMax', label: 'BharatPe' },
     { minKey: 'usdtMin', maxKey: 'usdtMax', label: 'USDT' },
+    { minKey: 'oxapayMin', maxKey: 'oxapayMax', label: 'Crypto (OxaPay)' },
   ] as const;
 
   for (const k of stringFields) {
@@ -3431,6 +3898,23 @@ app.put('/api/admin/payments', (req, res) => {
     db.payments.bharatpeCookie = '';
   } else if (typeof body.bharatpeCookie === 'string' && body.bharatpeCookie.trim()) {
     db.payments.bharatpeCookie = body.bharatpeCookie.trim().slice(0, 4000);
+  }
+  if (body.clearOxapayMerchantKey === true) {
+    db.payments.oxapayMerchantKey = '';
+  } else if (typeof body.oxapayMerchantKey === 'string' && body.oxapayMerchantKey.trim()) {
+    db.payments.oxapayMerchantKey = body.oxapayMerchantKey.trim().slice(0, 300);
+  }
+  if (body.oxapayLifetime !== undefined) {
+    const life = Math.round(Number(body.oxapayLifetime));
+    if (Number.isFinite(life)) {
+      db.payments.oxapayLifetime = Math.min(2880, Math.max(15, life));
+    }
+  }
+  if (body.oxapayUnderPaidCoverage !== undefined) {
+    const cov = Number(body.oxapayUnderPaidCoverage);
+    if (Number.isFinite(cov)) {
+      db.payments.oxapayUnderPaidCoverage = Math.min(60, Math.max(0, Math.round(cov * 100) / 100));
+    }
   }
   if (typeof body.bharatpeProxyUrl === 'string') {
     const cleanProxy = body.bharatpeProxyUrl.trim().slice(0, 500);
@@ -3475,7 +3959,27 @@ app.put('/api/admin/payments', (req, res) => {
   }
 
   saveDb();
+  broadcastGlobalStoreUpdate();
   res.json({ data: getAdminPayload() });
+});
+
+app.post('/api/admin/oxapay/test', async (req, res) => {
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
+  const db = getDb();
+  const body = (req.body || {}) as { merchantKey?: string };
+  const candidateKey =
+    (typeof body.merchantKey === 'string' && body.merchantKey.trim()) ||
+    resolveOxaPayMerchantKey(db.payments.oxapayMerchantKey);
+  if (!candidateKey) {
+    return res.status(400).json({ error: 'Enter your OxaPay Merchant API Key first.' });
+  }
+  const result = await testOxaPayMerchantKey(candidateKey);
+  if (!result.ok) {
+    return res.status(result.statusCode === 401 || result.statusCode === 403 ? 400 : 502).json({
+      error: result.error,
+    });
+  }
+  return res.json({ ok: true, detail: result.detail });
 });
 
 let imapSyncRunning = false;
@@ -3627,7 +4131,7 @@ async function syncPendingDepositsViaBharatpe(): Promise<{ checked: number; appr
 }
 
 app.post('/api/admin/bharatpe/test', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const draft = (req.body || {}) as {
     merchantId?: string;
@@ -3654,7 +4158,7 @@ app.post('/api/admin/bharatpe/test', async (req, res) => {
 });
 
 app.post('/api/admin/bharatpe/sync', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   if (!db.payments.bharatpeMid.trim() || !db.payments.bharatpeToken.trim()) {
     return res.status(400).json({ error: 'Save BharatPe Merchant ID and Token first' });
@@ -3670,7 +4174,7 @@ app.post('/api/admin/bharatpe/sync', async (req, res) => {
 });
 
 app.put('/api/admin/imap', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const body = req.body as {
     enabled?: boolean;
@@ -3720,7 +4224,7 @@ app.put('/api/admin/imap', (req, res) => {
 });
 
 app.post('/api/admin/imap/test', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const draft = req.body as {
     host?: string;
@@ -3752,7 +4256,7 @@ app.post('/api/admin/imap/test', async (req, res) => {
 });
 
 app.post('/api/admin/imap/sync', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   try {
     const summary = await syncPendingDepositsViaImap();
     return res.json({ ...summary, data: getAdminPayload() });
@@ -3764,7 +4268,7 @@ app.post('/api/admin/imap/sync', async (req, res) => {
 });
 
 app.post('/api/admin/imap/inspect', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const body = (req.body || {}) as {
     host?: string;
@@ -3808,7 +4312,7 @@ app.post('/api/admin/imap/inspect', async (req, res) => {
 });
 
 app.post('/api/admin/broadcast', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_stats')) return;
   const db = getDb();
   const msg = String((req.body as { message?: string }).message || '').trim();
   if (!msg) return res.status(400).json({ error: 'Message is required' });
@@ -3818,7 +4322,7 @@ app.post('/api/admin/broadcast', (req, res) => {
 });
 
 app.delete('/api/admin/broadcast/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_stats')) return;
   const db = getDb();
   db.broadcasts = db.broadcasts.filter((b) => b.id !== Number(req.params.id));
   saveDb();
@@ -3917,7 +4421,7 @@ app.delete('/api/admin/tickets/:id', (req, res) => {
 });
 
 app.put('/api/admin/reseller-api', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const body = (req.body || {}) as {
     enabled?: boolean;
@@ -3982,7 +4486,7 @@ app.put('/api/admin/reseller-api', (req, res) => {
 });
 
 app.post('/api/admin/apikeys', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const { owner, identifier, days, label } = req.body as {
     owner?: number | string;
@@ -4029,7 +4533,7 @@ app.post('/api/admin/apikeys', (req, res) => {
 });
 
 app.get('/api/admin/apikeys/:id/reveal', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const k = db.apikeys.find((x) => x.id === Number(req.params.id));
   if (!k) return res.status(404).json({ error: 'API key not found' });
@@ -4037,7 +4541,7 @@ app.get('/api/admin/apikeys/:id/reveal', (req, res) => {
 });
 
 app.post('/api/admin/apikeys/:id/extend', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const k = db.apikeys.find((x) => x.id === Number(req.params.id));
   if (!k) return res.status(404).json({ error: 'API key not found' });
@@ -4051,7 +4555,7 @@ app.post('/api/admin/apikeys/:id/extend', (req, res) => {
 });
 
 app.post('/api/admin/apikeys/:id/toggle', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const k = db.apikeys.find((x) => x.id === Number(req.params.id));
   if (k) {
@@ -4064,7 +4568,7 @@ app.post('/api/admin/apikeys/:id/toggle', (req, res) => {
 });
 
 app.delete('/api/admin/apikeys/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_bal')) return;
   const db = getDb();
   const target = db.apikeys.find((x) => x.id === Number(req.params.id));
   db.apikeys = db.apikeys.filter((x) => x.id !== Number(req.params.id));
@@ -4077,7 +4581,7 @@ app.delete('/api/admin/apikeys/:id', (req, res) => {
 });
 
 app.post('/api/admin/admins', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'primary_only')) return;
   const db = getDb();
   const { username, password, perms } = req.body as {
     username?: string;
@@ -4086,16 +4590,20 @@ app.post('/api/admin/admins', (req, res) => {
   };
   const cleanUser = String(username || '').trim();
   const rawPass = String(password || '');
-  if (!cleanUser || rawPass.length < 6) {
-    return res.status(400).json({ error: 'Username and password (min 6 chars) required' });
+  if (!cleanUser || rawPass.length < 6 || rawPass.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `Username and password (6–${MAX_PASSWORD_LENGTH} chars) required` });
   }
-  if (db.admins.some((a) => a.username === cleanUser) || db.primaryAdmin?.username === cleanUser) {
+  if (
+    db.admins.some((a) => a.username.toLowerCase() === cleanUser.toLowerCase()) ||
+    isPrimaryAdminUsername(cleanUser)
+  ) {
     return res.status(409).json({ error: 'Username already exists' });
   }
   db.admins.push({
     id: Date.now(),
     username: cleanUser,
     passwordHash: hashPassword(rawPass),
+    tokenVersion: 0,
     p_add_stock: Boolean(perms?.p_add_stock),
     p_manage_stock: Boolean(perms?.p_manage_stock),
     p_stats: Boolean(perms?.p_stats),
@@ -4107,7 +4615,7 @@ app.post('/api/admin/admins', (req, res) => {
 });
 
 app.post('/api/admin/admins/:id/perm', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'primary_only')) return;
   const db = getDb();
   const a = db.admins.find((x) => x.id === Number(req.params.id));
   const key = String((req.body as { key?: string }).key || '');
@@ -4121,18 +4629,21 @@ app.post('/api/admin/admins/:id/perm', (req, res) => {
 });
 
 app.put('/api/admin/admins/:id/password', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'primary_only')) return;
   const db = getDb();
   const a = db.admins.find((x) => x.id === Number(req.params.id));
   const pw = String((req.body as { password?: string }).password || '');
-  if (!a || pw.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (!a || pw.length < 6 || pw.length > MAX_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `Password must be 6–${MAX_PASSWORD_LENGTH} characters` });
+  }
   a.passwordHash = hashPassword(pw);
+  a.tokenVersion = (Number(a.tokenVersion) || 0) + 1;
   saveDb();
   res.json({ data: getAdminPayload() });
 });
 
 app.delete('/api/admin/admins/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'primary_only')) return;
   const db = getDb();
   db.admins = db.admins.filter((x) => x.id !== Number(req.params.id));
   saveDb();
@@ -4140,7 +4651,7 @@ app.delete('/api/admin/admins/:id', (req, res) => {
 });
 
 app.put('/api/admin/servers/:no', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const no = Number(req.params.no) as 1 | 2 | 3;
   const db = getDb();
   const srv = db.servers.find((s) => s.no === no);
@@ -4175,7 +4686,7 @@ app.put('/api/admin/servers/:no', (req, res) => {
 });
 
 app.post('/api/admin/servers/:no/test', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const no = Number(req.params.no) as 1 | 2 | 3;
   const db = getDb();
   const srv = db.servers.find((s) => s.no === no);
@@ -4197,7 +4708,7 @@ app.post('/api/admin/servers/:no/test', async (req, res) => {
 });
 
 app.delete('/api/admin/servers/:no', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const no = Number(req.params.no) as 1 | 2 | 3;
   const db = getDb();
   const srv = db.servers.find((s) => s.no === no);
@@ -4210,7 +4721,7 @@ app.delete('/api/admin/servers/:no', (req, res) => {
 });
 
 app.put('/api/admin/smm/api', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const { url, key } = req.body as { url?: string; key?: string };
   if (url && url.trim()) {
     const check = validateExternalApiUrl(url);
@@ -4225,7 +4736,7 @@ app.put('/api/admin/smm/api', (req, res) => {
 });
 
 app.post('/api/admin/smm/test', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const draft = req.body as { url?: string; key?: string };
   const testUrl = (draft.url || db.smm.url || '').trim();
@@ -4241,7 +4752,7 @@ app.post('/api/admin/smm/test', async (req, res) => {
 });
 
 app.post('/api/admin/smm/categories', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const name = String((req.body as { name?: string }).name || '').trim();
   if (!name) return res.status(400).json({ error: 'Category name required' });
   const db = getDb();
@@ -4252,7 +4763,7 @@ app.post('/api/admin/smm/categories', (req, res) => {
 });
 
 app.delete('/api/admin/smm/categories/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const id = Number(req.params.id);
   const db = getDb();
   db.smm.cats = db.smm.cats.filter((c) => c.id !== id);
@@ -4262,19 +4773,27 @@ app.delete('/api/admin/smm/categories/:id', (req, res) => {
 });
 
 app.post('/api/admin/smm/services', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const { id, cat, name, rate, min, max, desc } = req.body as Record<string, unknown>;
   const idNum = Number(id);
-  if (!idNum || !String(name || '').trim()) return res.status(400).json({ error: 'Service ID and name required' });
+  if (!Number.isFinite(idNum) || idNum <= 0 || !String(name || '').trim()) {
+    return res.status(400).json({ error: 'Service ID and name required' });
+  }
+  const safeRate = Number(rate);
+  if (!Number.isFinite(safeRate) || safeRate < 0 || safeRate > 1_000_000) {
+    return res.status(400).json({ error: 'Valid non-negative service rate required' });
+  }
+  const safeMin = Math.max(1, Math.floor(Number(min) || 10));
+  const safeMax = Math.max(safeMin, Math.floor(Number(max) || 10000));
   if (db.smm.services.some((s) => s.id === idNum)) return res.status(409).json({ error: 'Service ID already exists' });
   db.smm.services.push({
     id: idNum,
     cat: Number(cat),
     name: String(name).trim(),
-    rate: Number(rate) || 0,
-    min: Number(min) || 10,
-    max: Number(max) || 10000,
+    rate: Number(safeRate.toFixed(2)),
+    min: safeMin,
+    max: safeMax,
     desc: String(desc || '').trim(),
   });
   saveDb();
@@ -4282,7 +4801,7 @@ app.post('/api/admin/smm/services', (req, res) => {
 });
 
 app.post('/api/admin/smm/services/bulk', async (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const { cat, ids, markup } = req.body as { cat?: number; ids?: number[]; markup?: number };
   if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: 'No valid IDs provided' });
@@ -4326,23 +4845,25 @@ app.post('/api/admin/smm/services/bulk', async (req, res) => {
 });
 
 app.put('/api/admin/smm/services/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   const svc = db.smm.services.find((s) => s.id === Number(req.params.id));
   if (!svc) return res.status(404).json({ error: 'Service not found' });
   const { name, desc, rate, cat, min, max } = req.body as Record<string, unknown>;
   if (typeof name === 'string' && name.trim()) svc.name = name.trim();
   if (typeof desc === 'string') svc.desc = desc.trim();
-  if (typeof rate === 'number') svc.rate = rate;
-  if (typeof cat === 'number') svc.cat = cat;
-  if (typeof min === 'number') svc.min = min;
-  if (typeof max === 'number') svc.max = max;
+  if (typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1_000_000) {
+    svc.rate = Number(rate.toFixed(2));
+  }
+  if (typeof cat === 'number' && Number.isFinite(cat)) svc.cat = cat;
+  if (typeof min === 'number' && Number.isFinite(min) && min >= 1) svc.min = Math.floor(min);
+  if (typeof max === 'number' && Number.isFinite(max) && max >= svc.min) svc.max = Math.floor(max);
   saveDb();
   res.json({ data: getAdminPayload() });
 });
 
 app.delete('/api/admin/smm/services/:id', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_manage_stock')) return;
   const db = getDb();
   db.smm.services = db.smm.services.filter((s) => s.id !== Number(req.params.id));
   saveDb();
@@ -4350,21 +4871,27 @@ app.delete('/api/admin/smm/services/:id', (req, res) => {
 });
 
 app.put('/api/admin/settings', (req, res) => {
-  if (!requireAdmin(req, res)) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
   const body = (req.body || {}) as Record<string, unknown>;
 
   if (typeof body.support === 'string') {
     const clean = body.support.trim().slice(0, 300);
-    if (clean && !/^https?:\/\//i.test(clean)) {
-      return res.status(400).json({ error: 'Support URL must start with http:// or https://' });
+    if (clean) {
+      const check = validateExternalApiUrl(clean);
+      if (!check.ok) {
+        return res.status(400).json({ error: `Invalid Support URL: ${check.error}` });
+      }
     }
     db.settings.support = clean;
   }
   if (typeof body.supportCh === 'string') {
     const clean = body.supportCh.trim().slice(0, 300);
-    if (clean && !/^https?:\/\//i.test(clean)) {
-      return res.status(400).json({ error: 'Support channel URL must start with http:// or https://' });
+    if (clean) {
+      const check = validateExternalApiUrl(clean);
+      if (!check.ok) {
+        return res.status(400).json({ error: `Invalid Support channel URL: ${check.error}` });
+      }
     }
     db.settings.supportCh = clean;
   }
@@ -4396,13 +4923,8 @@ app.put('/api/admin/settings', (req, res) => {
 });
 
 app.put('/api/admin/google-auth', (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required for Google Login configuration' });
-  }
 
   const body = (req.body || {}) as Record<string, unknown>;
   if (typeof body.enabled === 'boolean') {
@@ -4431,13 +4953,8 @@ app.put('/api/admin/google-auth', (req, res) => {
 });
 
 app.put('/api/admin/email-otp', (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required for Gmail OTP configuration' });
-  }
 
   const body = (req.body || {}) as Record<string, unknown>;
   if (typeof body.enabled === 'boolean') {
@@ -4512,13 +5029,8 @@ app.put('/api/admin/email-otp', (req, res) => {
 });
 
 app.post('/api/admin/email-otp/test', async (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required for Gmail OTP test' });
-  }
 
   const body = (req.body || {}) as {
     useImapCredentials?: boolean;
@@ -4533,6 +5045,17 @@ app.post('/api/admin/email-otp/test', async (req, res) => {
     resendApiKey?: string;
     testToEmail?: string;
   };
+
+  if (body.smtpHost?.trim()) {
+    const hostCheck = validateExternalApiUrl(`https://${body.smtpHost.trim().toLowerCase()}`);
+    if (!hostCheck.ok) return res.status(400).json({ error: 'Invalid SMTP host' });
+  }
+  if (typeof body.webhookUrl === 'string' && body.webhookUrl.trim()) {
+    const hookCheck = validateExternalApiUrl(body.webhookUrl.trim());
+    if (!hookCheck.ok || hookCheck.url.protocol !== 'https:') {
+      return res.status(400).json({ error: 'HTTPS Gmail Relay URL must be a valid https:// URL' });
+    }
+  }
 
   const mergedCfg = {
     ...db.emailOtp,
@@ -4571,13 +5094,8 @@ app.post('/api/admin/email-otp/test', async (req, res) => {
 });
 
 app.put('/api/admin/github-backup', (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required for GitHub auto-backup' });
-  }
 
   const body = (req.body || {}) as Record<string, unknown>;
   const nextRepo = typeof body.repo === 'string' ? body.repo : db.githubBackup.repo;
@@ -4624,13 +5142,7 @@ app.put('/api/admin/github-backup', (req, res) => {
 });
 
 app.post('/api/admin/github-backup/run', async (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
-  const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required to run GitHub backup' });
-  }
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
 
   const result = await runGithubFullBackup('manual');
   if (!result.ok) {
@@ -4647,25 +5159,13 @@ app.post('/api/admin/github-backup/run', async (req, res) => {
 });
 
 app.get('/api/admin/backup', (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
-  const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required for full database backup' });
-  }
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const backup = exportFullDbBackup();
   return res.json({ backup });
 });
 
 app.post('/api/admin/restore', (req, res) => {
-  const adminUsername = requireAdmin(req, res);
-  if (!adminUsername) return;
-  const db = getDb();
-  const sub = db.admins.find((a) => a.username === adminUsername);
-  if (sub && !sub.p_settings) {
-    return res.status(403).json({ error: 'Settings permission required to restore database' });
-  }
+  if (!requireAdminPermission(req, res, 'p_settings')) return;
   const payload =
     req.body && typeof req.body === 'object' && 'backup' in req.body
       ? (req.body as { backup: unknown }).backup
@@ -4871,10 +5371,28 @@ function appendTicketMessage(params: {
 }
 
 function attachSupportWebSocketServer(httpServer: http.Server): void {
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/support' });
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/support', maxPayload: 32 * 1024 });
 
   wss.on('connection', (ws, req) => {
-    const reqUrl = new URL(req.url || '/ws/support', `http://${req.headers.host || 'localhost'}`);
+    const originHeader = String(req.headers.origin || '').trim();
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (originHeader && expectedHost) {
+      try {
+        const originUrl = new URL(originHeader);
+        if (originUrl.host.toLowerCase() !== expectedHost) {
+          ws.close(4003, 'Forbidden origin');
+          return;
+        }
+      } catch {
+        ws.close(4003, 'Forbidden origin');
+        return;
+      }
+    }
+
+    const reqUrl = new URL(req.url || '/ws/support', `http://${expectedHost || 'localhost'}`);
     const queryToken = reqUrl.searchParams.get('token');
     const requestedRole = reqUrl.searchParams.get('role');
     const cookies = parseCookies(req.headers.cookie);
@@ -4894,15 +5412,23 @@ function attachSupportWebSocketServer(httpServer: http.Server): void {
     let client: SupportWsClient;
 
     if (session.role === 'admin' && session.adminUsername) {
+      const uname = session.adminUsername;
+      if (!isPrimaryAdminUsername(uname)) {
+        const sub = db.admins.find((a) => safeStringEqual(a.username.toLowerCase(), uname.toLowerCase()));
+        if (!sub || (Number(session.ver) || 0) !== (Number(sub.tokenVersion) || 0)) {
+          ws.close(4003, 'Forbidden');
+          return;
+        }
+      }
       client = {
         ws,
         role: 'admin',
-        adminUsername: session.adminUsername,
+        adminUsername: uname,
         joinedTickets: new Set<number>(),
       };
     } else if (session.role === 'user' && session.userId) {
       const user = db.users.find((u) => u.id === session.userId);
-      if (!user || user.banned) {
+      if (!user || user.banned || (Number(session.ver) || 0) !== (Number(user.tokenVersion) || 0)) {
         ws.close(4003, 'Forbidden');
         return;
       }
@@ -5053,6 +5579,20 @@ app.use(
     broadcastUserState,
     broadcastAdminUpdate,
   }),
+);
+
+// Catch-all Express error handler to ensure stack traces are never leaked to clients
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) => {
+    if (res.headersSent) return next(err);
+    console.error('[Server] Unhandled route error:', err instanceof Error ? err.message : err);
+    return res.status(500).json({ error: 'Internal server error' });
+  },
 );
 
 // ============================================================

@@ -7,10 +7,12 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Coins,
   Copy,
   CreditCard,
   Crown,
   Download,
+  ExternalLink,
   Gift,
   ImagePlus,
   KeyRound,
@@ -18,6 +20,7 @@ import {
   LogOut,
   MessageSquare,
   Plus,
+  RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
@@ -29,12 +32,20 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../store/StoreContext';
 import { formatMoney, formatMoneyCompact } from '../../lib/format';
-import { SupportTicket, TicketMessage } from '../../types';
+import { OxaPayInvoiceSession, SupportTicket, TicketMessage } from '../../types';
 import { LiveAmbientBackdrop } from './LiveAmbientBackdrop';
+import { isSafeExternalHref, safeExternalHref } from '../../utils/safeUrl';
 
 export const DepositView: React.FC = () => {
-  const { userState, navigateStore, submitDeposit, showToast } = useStore();
-  const [method, setMethod] = useState<'upi' | 'fampay' | 'bharatpe' | 'usdt'>('upi');
+  const {
+    userState,
+    navigateStore,
+    submitDeposit,
+    createOxaPayCryptoInvoice,
+    verifyDepositViaImap,
+    showToast,
+  } = useStore();
+  const [method, setMethod] = useState<'upi' | 'fampay' | 'bharatpe' | 'crypto' | 'usdt'>('upi');
   const [amount, setAmount] = useState<string>('500');
   const [utr, setUtr] = useState<string>('');
   const [screenshot, setScreenshot] = useState<string>('');
@@ -42,6 +53,9 @@ export const DepositView: React.FC = () => {
   const [compressingShot, setCompressingShot] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [generatedQr, setGeneratedQr] = useState<string>('');
+  const [cryptoInvoice, setCryptoInvoice] = useState<OxaPayInvoiceSession | null>(null);
+  const [cryptoQr, setCryptoQr] = useState<string>('');
+  const [checkingCrypto, setCheckingCrypto] = useState(false);
   const shotInputRef = useRef<HTMLInputElement | null>(null);
 
   const p = userState?.payments;
@@ -58,6 +72,7 @@ export const DepositView: React.FC = () => {
     const manualRange = normalizeRange(p?.manualMin, p?.manualMax, 10, 50000);
     const fampayRange = normalizeRange(p?.fampayMin, p?.fampayMax, 10, 50000);
     const bharatpeRange = normalizeRange(p?.bharatpeMin, p?.bharatpeMax, 10, 50000);
+    const cryptoRange = normalizeRange(p?.oxapayMin, p?.oxapayMax, 100, 500000);
     const usdtRange = normalizeRange(p?.usdtMin, p?.usdtMax, 100, 500000);
 
     const parsedAmt = parseFloat(amount) || 0;
@@ -103,6 +118,17 @@ export const DepositView: React.FC = () => {
           : '',
       },
       {
+        id: 'crypto' as const,
+        title: 'Crypto',
+        sub: 'BTC, USDT, LTC, TRX, TON & 20+ Coins · Instant Auto',
+        min: cryptoRange.min,
+        max: cryptoRange.max,
+        icon: Coins,
+        enabled: Boolean(p?.oxapayEnabled),
+        customQr: '',
+        qrPayload: '',
+      },
+      {
         id: 'usdt' as const,
         title: 'USDT (TRC20)',
         sub: `Rate ₹${usdtRate} / USDT · Admin verify`,
@@ -124,9 +150,55 @@ export const DepositView: React.FC = () => {
   }, [enabledMethods, method]);
 
   const activeMethod = enabledMethods.find((m) => m.id === method) || enabledMethods[0];
+  const isCryptoMethod = activeMethod?.id === 'crypto';
   const isSelectedAutoMethod =
     (activeMethod?.id === 'fampay' && isFampayAuto) ||
-    (activeMethod?.id === 'bharatpe' && isBharatpeAuto);
+    (activeMethod?.id === 'bharatpe' && isBharatpeAuto) ||
+    isCryptoMethod;
+
+  const liveCryptoDeposit = useMemo(() => {
+    if (!cryptoInvoice) return null;
+    return (userState?.deposits || []).find((d) => d.id === cryptoInvoice.depositId) || null;
+  }, [userState?.deposits, cryptoInvoice]);
+
+  useEffect(() => {
+    let active = true;
+    if (!cryptoInvoice?.paymentUrl) {
+      setCryptoQr('');
+      return () => {
+        active = false;
+      };
+    }
+    QRCode.toDataURL(cryptoInvoice.paymentUrl, {
+      width: 240,
+      margin: 1,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (active) setCryptoQr(url);
+      })
+      .catch(() => {
+        if (active) setCryptoQr('');
+      });
+    return () => {
+      active = false;
+    };
+  }, [cryptoInvoice?.paymentUrl]);
+
+  // Automatic 6-second polling while a Crypto invoice is open and still pending
+  useEffect(() => {
+    if (!cryptoInvoice) return;
+    if (liveCryptoDeposit && liveCryptoDeposit.status !== 'pending') return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      if (!active) return;
+      void verifyDepositViaImap(cryptoInvoice.depositId, true);
+    }, 6_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [cryptoInvoice, liveCryptoDeposit, verifyDepositViaImap]);
 
   const amountPresets = useMemo(() => {
     if (!activeMethod) return ['100', '500', '1000', '2000'];
@@ -271,6 +343,17 @@ export const DepositView: React.FC = () => {
       showToast(`Maximum deposit for ${activeMethod.title} is ${formatMoneyCompact(activeMethod.max)}`, 'err');
       return;
     }
+
+    if (activeMethod.id === 'crypto') {
+      setSubmitting(true);
+      const session = await createOxaPayCryptoInvoice(num);
+      setSubmitting(false);
+      if (session) {
+        setCryptoInvoice(session);
+      }
+      return;
+    }
+
     setSubmitting(true);
     const ok = await submitDeposit(
       activeMethod.title,
@@ -403,229 +486,370 @@ export const DepositView: React.FC = () => {
               />
             </div>
 
-            {activeQrSrc && (
-              <div className="rounded-2xl border border-white/90 bg-white/55 dark:bg-slate-900/60 backdrop-blur-md p-4 flex flex-col items-center text-center gap-3 shadow-2xs">
-                <div className="bg-white dark:bg-slate-900/85 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-700/75 shadow-xs">
-                  <img
-                    src={activeQrSrc}
-                    alt={`${activeMethod?.title} QR Code`}
-                    className="w-44 h-44 object-contain"
-                  />
-                </div>
-                <div className="flex items-center justify-between w-full gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span>
-                    {activeMethod?.customQr
-                      ? 'Scan QR code to pay'
-                      : 'Auto-generated QR for selected amount'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleDownloadQr}
-                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-700/85 text-slate-700 dark:text-slate-300 font-semibold inline-flex items-center gap-1 shrink-0"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Save QR
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="rounded-xl border border-white/85 bg-white/60 dark:bg-slate-900/65 backdrop-blur-md p-4 space-y-2.5 text-sm">
-              {activeMethod?.id === 'upi' && (
-                <>
+            {isCryptoMethod ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/12 backdrop-blur-md p-4 space-y-2 text-sm">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">UPI ID</span>
-                    <button
-                      type="button"
-                      onClick={() => copyDetail(p?.manualUpi || '', 'UPI ID')}
-                      className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
-                    >
-                      {p?.manualUpi || 'Not configured in Admin'}
-                      {p?.manualUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">Beneficiary</span>
-                    <span className="font-medium text-slate-900 dark:text-slate-100">{p?.manualName || '—'}</span>
-                  </div>
-                </>
-              )}
-
-              {activeMethod?.id === 'fampay' && (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">Fampay UPI</span>
-                    <button
-                      type="button"
-                      onClick={() => copyDetail(p?.fampayUpi || '', 'Fampay UPI')}
-                      className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
-                    >
-                      {p?.fampayUpi || 'Not configured in Admin'}
-                      {p?.fampayUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">Display Name</span>
-                    <span className="font-medium text-slate-900 dark:text-slate-100">{p?.fampayName || '—'}</span>
-                  </div>
-                </>
-              )}
-
-              {activeMethod?.id === 'bharatpe' && (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400">BharatPe UPI</span>
-                    <button
-                      type="button"
-                      onClick={() => copyDetail(p?.bharatpeUpi || '', 'BharatPe UPI')}
-                      className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
-                    >
-                      {p?.bharatpeUpi || 'Not configured'}
-                      {p?.bharatpeUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <span>Merchant ID</span>
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{p?.bharatpeMid || '—'}</span>
-                  </div>
-                </>
-              )}
-
-              {activeMethod?.id === 'usdt' && (
-                <>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500 dark:text-slate-400 shrink-0">Address ({p?.usdtNet || 'TRC20'})</span>
-                    <button
-                      type="button"
-                      onClick={() => copyDetail(p?.usdtAddr || '', 'USDT Address')}
-                      className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 truncate inline-flex items-center gap-1.5 hover:text-emerald-700"
-                    >
-                      {p?.usdtAddr || 'Not set'}
-                      {p?.usdtAddr && <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                    <span>Estimated USDT</span>
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      {((parseFloat(amount) || 0) / usdtRate).toFixed(2)} USDT
+                    <span className="text-slate-600 dark:text-slate-300 font-medium">Supported Coins</span>
+                    <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                      USDT · BTC · LTC · TRX · TON · ETH
                     </span>
                   </div>
-                </>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                {activeMethod?.id === 'usdt'
-                  ? 'Transaction Hash (TXID)'
-                  : activeMethod?.id === 'fampay'
-                    ? 'FamPay UTR / Payment ID'
-                    : 'UTR / 12-Digit Reference Number'}
-              </label>
-              <input
-                type="text"
-                required
-                value={utr}
-                onChange={(e) => setUtr(e.target.value)}
-                placeholder={
-                  activeMethod?.id === 'usdt'
-                    ? '0x...'
-                    : activeMethod?.id === 'fampay'
-                      ? 'Enter 12-digit UTR or FamPay Payment ID (e.g. FMP...)'
-                      : 'Enter 12-digit UTR number'
-                }
-                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl glass-input border border-slate-200/90 dark:border-slate-700/75 text-sm font-mono focus:border-emerald-600 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Payment Screenshot <span className="text-xs font-normal text-slate-400">(Proof of payment)</span>
-              </label>
-              <input
-                ref={shotInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={handleScreenshotPick}
-                className="hidden"
-              />
-              {screenshot ? (
-                <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/40 dark:bg-emerald-500/15 p-3 flex items-center gap-3">
-                  <img
-                    src={screenshot}
-                    alt="Payment screenshot preview"
-                    className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/85 shrink-0"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {screenshotName || 'Payment screenshot attached'}
-                    </div>
-                    <div className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
-                      Ready to submit with your UTR
-                    </div>
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                    <span>Estimated USD Invoice</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                      ${Math.max(0.1, (parseFloat(amount) || 0) / usdtRate).toFixed(2)} USD (₹{usdtRate}/USD)
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => shotInputRef.current?.click()}
-                      className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/85 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
-                    >
-                      Change
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScreenshot('');
-                        setScreenshotName('');
-                        if (shotInputRef.current) shotInputRef.current.value = '';
-                      }}
-                      className="p-1.5 rounded-lg bg-white dark:bg-slate-900/85 border border-red-200 dark:border-red-500/35 hover:bg-red-50 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 cursor-pointer"
-                      aria-label="Remove screenshot"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                  <div className="text-[11px] text-emerald-800 dark:text-emerald-300/90 pt-1">
+                    Instant automatic credit — choose any supported cryptocurrency on the secure checkout page. No UTR or screenshot needed.
                   </div>
                 </div>
-              ) : (
+
+                {cryptoInvoice ? (
+                  <div className="rounded-2xl border border-slate-200 dark:border-white/15 bg-white/80 dark:bg-black/50 p-4 sm:p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <div className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                          Crypto Invoice Ready
+                        </div>
+                        <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                          {formatMoney(cryptoInvoice.amountInr)} · ${cryptoInvoice.amountUsd.toFixed(2)} USD
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                          liveCryptoDeposit?.status === 'success'
+                            ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+                            : liveCryptoDeposit?.status === 'rejected'
+                              ? 'bg-red-100 dark:bg-red-500/20 text-red-700 dark:text-red-300'
+                              : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                        }`}
+                      >
+                        {liveCryptoDeposit?.status === 'success'
+                          ? 'Paid & Credited ✓'
+                          : liveCryptoDeposit?.status === 'rejected'
+                            ? 'Expired / Failed'
+                            : `Status: ${liveCryptoDeposit?.oxapayStatus || cryptoInvoice.status}`}
+                      </span>
+                    </div>
+
+                    {liveCryptoDeposit?.status === 'success' ? (
+                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 p-4 text-center space-y-3">
+                        <CheckCircle2 className="w-8 h-8 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                        <div className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
+                          {formatMoney(cryptoInvoice.amountInr)} has been credited to your wallet!
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => navigateStore('wallet')}
+                          className="min-h-[42px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          View Wallet Balance
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {cryptoQr && (
+                          <div className="flex flex-col items-center gap-2">
+                            <div className="bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs">
+                              <img
+                                src={cryptoQr}
+                                alt="Crypto Payment QR"
+                                className="w-40 h-40 object-contain"
+                              />
+                            </div>
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              Scan QR or click the button below to pay with Crypto
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-slate-100/80 dark:bg-white/5 border border-slate-200/80 dark:border-white/10">
+                          <span className="text-slate-500 dark:text-slate-400">Track ID</span>
+                          <button
+                            type="button"
+                            onClick={() => copyDetail(cryptoInvoice.trackId, 'Track ID')}
+                            className="font-mono font-semibold text-slate-900 dark:text-white inline-flex items-center gap-1.5 hover:text-emerald-600 cursor-pointer"
+                          >
+                            {cryptoInvoice.trackId}
+                            <Copy className="w-3.5 h-3.5 text-slate-400" />
+                          </button>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2.5">
+                          <a
+                            href={safeExternalHref(cryptoInvoice.paymentUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 shadow-md transition-all"
+                          >
+                            <span>Pay with Crypto</span>
+                            <ExternalLink className="w-4 h-4" />
+                          </a>
+                          <button
+                            type="button"
+                            disabled={checkingCrypto}
+                            onClick={async () => {
+                              setCheckingCrypto(true);
+                              await verifyDepositViaImap(cryptoInvoice.depositId, false);
+                              setCheckingCrypto(false);
+                            }}
+                            className="min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-slate-800 dark:text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${checkingCrypto ? 'animate-spin' : ''}`} />
+                            {checkingCrypto ? 'Checking…' : 'Check Status'}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setCryptoInvoice(null)}
+                          className="w-full text-center text-xs font-medium text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-white cursor-pointer"
+                        >
+                          Change amount &amp; create new invoice
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full min-h-[48px] py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 text-white font-semibold text-sm shadow-[0_12px_24px_-8px_rgba(5,150,105,0.55)] transition-all active:scale-[0.98] inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Coins className="w-4 h-4" />
+                    {submitting ? 'Creating Crypto Invoice…' : 'Continue to Crypto Payment'}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                {activeQrSrc && (
+                  <div className="rounded-2xl border border-white/90 bg-white/55 dark:bg-slate-900/60 backdrop-blur-md p-4 flex flex-col items-center text-center gap-3 shadow-2xs">
+                    <div className="bg-white dark:bg-slate-900/85 p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-700/75 shadow-xs">
+                      <img
+                        src={activeQrSrc}
+                        alt={`${activeMethod?.title} QR Code`}
+                        className="w-44 h-44 object-contain"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between w-full gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span>
+                        {activeMethod?.customQr
+                          ? 'Scan QR code to pay'
+                          : 'Auto-generated QR for selected amount'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleDownloadQr}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-100 dark:hover:bg-slate-700/85 text-slate-700 dark:text-slate-300 font-semibold inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Save QR
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-white/85 bg-white/60 dark:bg-slate-900/65 backdrop-blur-md p-4 space-y-2.5 text-sm">
+                  {activeMethod?.id === 'upi' && (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">UPI ID</span>
+                        <button
+                          type="button"
+                          onClick={() => copyDetail(p?.manualUpi || '', 'UPI ID')}
+                          className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
+                        >
+                          {p?.manualUpi || 'Not configured in Admin'}
+                          {p?.manualUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">Beneficiary</span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100">{p?.manualName || '—'}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {activeMethod?.id === 'fampay' && (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">Fampay UPI</span>
+                        <button
+                          type="button"
+                          onClick={() => copyDetail(p?.fampayUpi || '', 'Fampay UPI')}
+                          className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
+                        >
+                          {p?.fampayUpi || 'Not configured in Admin'}
+                          {p?.fampayUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">Display Name</span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100">{p?.fampayName || '—'}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {activeMethod?.id === 'bharatpe' && (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">BharatPe UPI</span>
+                        <button
+                          type="button"
+                          onClick={() => copyDetail(p?.bharatpeUpi || '', 'BharatPe UPI')}
+                          className="font-mono font-semibold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5 hover:text-emerald-700"
+                        >
+                          {p?.bharatpeUpi || 'Not configured'}
+                          {p?.bharatpeUpi && <Copy className="w-3.5 h-3.5 text-slate-400" />}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <span>Merchant ID</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">{p?.bharatpeMid || '—'}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {activeMethod?.id === 'usdt' && (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-500 dark:text-slate-400 shrink-0">Address ({p?.usdtNet || 'TRC20'})</span>
+                        <button
+                          type="button"
+                          onClick={() => copyDetail(p?.usdtAddr || '', 'USDT Address')}
+                          className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 truncate inline-flex items-center gap-1.5 hover:text-emerald-700"
+                        >
+                          {p?.usdtAddr || 'Not set'}
+                          {p?.usdtAddr && <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                        <span>Estimated USDT</span>
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {((parseFloat(amount) || 0) / usdtRate).toFixed(2)} USDT
+                        </span>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    {activeMethod?.id === 'usdt'
+                      ? 'Transaction Hash (TXID)'
+                      : activeMethod?.id === 'fampay'
+                        ? 'FamPay UTR / Payment ID'
+                        : 'UTR / 12-Digit Reference Number'}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={utr}
+                    onChange={(e) => setUtr(e.target.value)}
+                    placeholder={
+                      activeMethod?.id === 'usdt'
+                        ? '0x...'
+                        : activeMethod?.id === 'fampay'
+                          ? 'Enter 12-digit UTR or FamPay Payment ID (e.g. FMP...)'
+                          : 'Enter 12-digit UTR number'
+                    }
+                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl glass-input border border-slate-200/90 dark:border-slate-700/75 text-sm font-mono focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Payment Screenshot <span className="text-xs font-normal text-slate-400">(Proof of payment)</span>
+                  </label>
+                  <input
+                    ref={shotInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleScreenshotPick}
+                    className="hidden"
+                  />
+                  {screenshot ? (
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50/40 dark:bg-emerald-500/15 p-3 flex items-center gap-3">
+                      <img
+                        src={screenshot}
+                        alt="Payment screenshot preview"
+                        className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/85 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {screenshotName || 'Payment screenshot attached'}
+                        </div>
+                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          Ready to submit with your UTR
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => shotInputRef.current?.click()}
+                          className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/85 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+                        >
+                          Change
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScreenshot('');
+                            setScreenshotName('');
+                            if (shotInputRef.current) shotInputRef.current.value = '';
+                          }}
+                          className="p-1.5 rounded-lg bg-white dark:bg-slate-900/85 border border-red-200 dark:border-red-500/35 hover:bg-red-50 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 cursor-pointer"
+                          aria-label="Remove screenshot"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={compressingShot}
+                      onClick={() => shotInputRef.current?.click()}
+                      className="w-full min-h-[54px] px-4 py-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-600/80 hover:border-emerald-500 bg-white/70 dark:bg-slate-900/70 hover:bg-emerald-50/40 text-slate-600 dark:text-slate-300 hover:text-emerald-800 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <ImagePlus className="w-4 h-4 text-emerald-600" />
+                      <span>{compressingShot ? 'Processing screenshot…' : 'Upload Payment Screenshot'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {activeMethod?.id === 'fampay' && isFampayAuto ? (
+                  <div className="rounded-xl bg-emerald-50/85 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+                    FamPay Instant Auto-Verification is active — pay the exact amount and enter your 12-digit UTR or FamPay Payment ID. Your wallet will credit automatically once verified (one-time per payment).
+                  </div>
+                ) : activeMethod?.id === 'bharatpe' && isBharatpeAuto ? (
+                  <div className="rounded-xl bg-emerald-50/85 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
+                    BharatPe Instant Auto-Verification is active — enter your exact 12-digit UTR after paying and your wallet will credit automatically once confirmed.
+                  </div>
+                ) : activeMethod?.id === 'upi' || activeMethod?.id === 'usdt' ? (
+                  <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300">
+                    Manual Admin Verification — after paying, enter your UTR / TXID and upload your payment screenshot. Our admin team will verify and credit your wallet shortly.
+                  </div>
+                ) : null}
+
                 <button
-                  type="button"
-                  disabled={compressingShot}
-                  onClick={() => shotInputRef.current?.click()}
-                  className="w-full min-h-[54px] px-4 py-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-600/80 hover:border-emerald-500 bg-white/70 dark:bg-slate-900/70 hover:bg-emerald-50/40 text-slate-600 dark:text-slate-300 hover:text-emerald-800 text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  type="submit"
+                  disabled={submitting || compressingShot}
+                  className="w-full min-h-[48px] py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 text-white font-semibold text-sm shadow-[0_12px_24px_-8px_rgba(5,150,105,0.55)] transition-all active:scale-[0.98] cursor-pointer"
                 >
-                  <ImagePlus className="w-4 h-4 text-emerald-600" />
-                  <span>{compressingShot ? 'Processing screenshot…' : 'Upload Payment Screenshot'}</span>
+                  {submitting
+                    ? isSelectedAutoMethod
+                      ? 'Verifying Payment…'
+                      : 'Submitting…'
+                    : isSelectedAutoMethod
+                      ? 'Submit & Verify Payment'
+                      : 'Submit for Admin Verification'}
                 </button>
-              )}
-            </div>
-
-            {activeMethod?.id === 'fampay' && isFampayAuto ? (
-              <div className="rounded-xl bg-emerald-50/85 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
-                FamPay Instant Auto-Verification is active — pay the exact amount and enter your 12-digit UTR or FamPay Payment ID. Your wallet will credit automatically once verified (one-time per payment).
-              </div>
-            ) : activeMethod?.id === 'bharatpe' && isBharatpeAuto ? (
-              <div className="rounded-xl bg-emerald-50/85 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/35 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-300">
-                BharatPe Instant Auto-Verification is active — enter your exact 12-digit UTR after paying and your wallet will credit automatically once confirmed.
-              </div>
-            ) : activeMethod?.id === 'upi' || activeMethod?.id === 'usdt' ? (
-              <div className="rounded-xl bg-slate-50/90 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 px-3.5 py-2.5 text-xs text-slate-700 dark:text-slate-300">
-                Manual Admin Verification — after paying, enter your UTR / TXID and upload your payment screenshot. Our admin team will verify and credit your wallet shortly.
-              </div>
-            ) : null}
-
-            <button
-              type="submit"
-              disabled={submitting || compressingShot}
-              className="w-full min-h-[48px] py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 text-white font-semibold text-sm shadow-[0_12px_24px_-8px_rgba(5,150,105,0.55)] transition-all active:scale-[0.98] cursor-pointer"
-            >
-              {submitting
-                ? isSelectedAutoMethod
-                  ? 'Verifying Payment…'
-                  : 'Submitting…'
-                : isSelectedAutoMethod
-                  ? 'Submit & Verify Payment'
-                  : 'Submit for Admin Verification'}
-            </button>
+              </>
+            )}
           </form>
         </div>
       )}
@@ -641,6 +865,7 @@ export const WalletView: React.FC = () => {
     const m = methodName.toLowerCase();
     if (m.includes('fampay')) return Boolean(userState?.imapAutoVerifyEnabled);
     if (m.includes('bharatpe')) return Boolean(userState?.bharatpeAutoVerifyEnabled);
+    if (m === 'crypto' || m.includes('oxapay')) return Boolean(userState?.oxapayAutoVerifyEnabled);
     return false;
   };
 
@@ -649,10 +874,15 @@ export const WalletView: React.FC = () => {
       (userState?.deposits || []).filter(
         (d) => d.status === 'pending' && !d.isRedeem && isMethodAutoVerifiable(d.method),
       ),
-    [userState?.deposits, userState?.imapAutoVerifyEnabled, userState?.bharatpeAutoVerifyEnabled],
+    [
+      userState?.deposits,
+      userState?.imapAutoVerifyEnabled,
+      userState?.bharatpeAutoVerifyEnabled,
+      userState?.oxapayAutoVerifyEnabled,
+    ],
   );
 
-  // Silent automatic re-verification every 6s for pending FamPay / BharatPe deposits (no manual button needed)
+  // Silent automatic re-verification every 6s for pending FamPay / BharatPe / Crypto deposits
   useEffect(() => {
     if (pendingAutoDeposits.length === 0) return;
     let active = true;
@@ -678,6 +908,7 @@ export const WalletView: React.FC = () => {
       isRedeem?: boolean;
       canAutoVerify?: boolean;
       hasScreenshot?: boolean;
+      paymentUrl?: string;
       kind: 'recharge' | 'purchase' | 'redeem';
       label: string;
       amount: number;
@@ -692,6 +923,10 @@ export const WalletView: React.FC = () => {
         isRedeem: d.isRedeem,
         canAutoVerify: !d.isRedeem && isMethodAutoVerifiable(d.method),
         hasScreenshot: Boolean(d.screenshot),
+        paymentUrl:
+          d.status === 'pending' && d.oxapayPaymentUrl && /^https:\/\//i.test(d.oxapayPaymentUrl)
+            ? d.oxapayPaymentUrl
+            : undefined,
         kind: d.isRedeem ? 'redeem' : 'recharge',
         label: d.method,
         amount: d.amount,
@@ -718,6 +953,7 @@ export const WalletView: React.FC = () => {
     userState?.orders,
     userState?.imapAutoVerifyEnabled,
     userState?.bharatpeAutoVerifyEnabled,
+    userState?.oxapayAutoVerifyEnabled,
     filter,
   ]);
 
@@ -827,7 +1063,18 @@ export const WalletView: React.FC = () => {
                       : ''}
                   </div>
                 </div>
-                <div className="flex items-center gap-3 shrink-0">
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {isSafeExternalHref(item.paymentUrl) && (
+                    <a
+                      href={safeExternalHref(item.paymentUrl)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
+                    >
+                      Pay Now
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                   <div
                     className={`font-mono font-bold text-sm tabular-nums ${
                       item.amount > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-900 dark:text-slate-100'
@@ -1071,11 +1318,11 @@ export const SupportView: React.FC = () => {
           <MessageSquare className="w-4 h-4" />
           New Live Support Chat
         </button>
-        {supportUrl && (
+        {isSafeExternalHref(supportUrl) && (
           <a
-            href={supportUrl}
+            href={safeExternalHref(supportUrl)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="min-h-[48px] px-5 py-3 rounded-xl bg-white dark:bg-slate-900/85 border border-slate-200 dark:border-slate-700/80 hover:bg-slate-50 dark:hover:bg-slate-800/85 text-slate-700 dark:text-slate-300 font-semibold text-sm inline-flex items-center justify-center whitespace-nowrap shrink-0"
           >
             Telegram Support

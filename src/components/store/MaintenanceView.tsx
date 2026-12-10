@@ -4,6 +4,7 @@ import { Clock, ExternalLink, RefreshCw, Send, Wrench } from 'lucide-react';
 import { useStore } from '../../store/StoreContext';
 import { LiveAmbientBackdrop } from './LiveAmbientBackdrop';
 import { SnowfallOverlay } from './SnowfallOverlay';
+import { isSafeExternalHref, safeExternalHref } from '../../utils/safeUrl';
 
 export const MaintenanceView: React.FC = () => {
   const { maintenance, refreshMaintenance } = useStore();
@@ -73,9 +74,9 @@ export const MaintenanceView: React.FC = () => {
               {checking ? 'Checking…' : 'Check Status'}
             </button>
 
-            {maintenance.support && /^https?:\/\//i.test(maintenance.support) && (
+            {isSafeExternalHref(maintenance.support) && (
               <a
-                href={maintenance.support}
+                href={safeExternalHref(maintenance.support)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-full sm:w-auto min-h-[46px] px-5 py-2.5 rounded-xl bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/20 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 transition-all active:scale-[0.98]"
@@ -86,10 +87,10 @@ export const MaintenanceView: React.FC = () => {
             )}
           </div>
 
-          {maintenance.supportCh && /^https?:\/\//i.test(maintenance.supportCh) && (
+          {isSafeExternalHref(maintenance.supportCh) && (
             <div className="pt-2 border-t border-white/10">
               <a
-                href={maintenance.supportCh}
+                href={safeExternalHref(maintenance.supportCh)}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-xs font-medium text-emerald-200/85 hover:text-emerald-200 inline-flex items-center gap-1.5 transition-colors"

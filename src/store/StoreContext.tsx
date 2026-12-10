@@ -8,6 +8,7 @@ import {
   CountryOption,
   ImapInspectReport,
   OrderRecord,
+  OxaPayInvoiceSession,
   PaymentSettings,
   PublicEmailOtpConfig,
   PublicGoogleAuthConfig,
@@ -177,6 +178,7 @@ interface StoreContextValue {
     screenshot?: string,
     invoiceId?: string,
   ) => Promise<boolean>;
+  createOxaPayCryptoInvoice: (amount: number) => Promise<OxaPayInvoiceSession | null>;
   verifyDepositViaImap: (depositId: number, silent?: boolean) => Promise<boolean>;
   redeemGiftCode: (code: string) => Promise<boolean>;
   createSupportTicket: (cat: SupportTicket['cat'], message: string) => Promise<SupportTicket | null>;
@@ -237,9 +239,12 @@ interface StoreContextValue {
       bharatpeCookie?: string;
       clearBharatpeCookie?: boolean;
       bharatpeProxyUrl?: string;
+      oxapayMerchantKey?: string;
+      clearOxapayMerchantKey?: boolean;
     },
     label: string,
   ) => Promise<void>;
+  testOxaPaySettings: (draft?: { merchantKey?: string }) => Promise<void>;
   testBharatpeSettings: (draft?: {
     merchantId?: string;
     token?: string;
@@ -1202,7 +1207,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const changeUserPassword = useCallback(
     async (oldPassword: string, newPassword: string, confirmPassword: string): Promise<boolean> => {
       if (!userToken) return false;
-      const res = await apiRequest<{ ok: boolean; user?: UserAccount }>(
+      const res = await apiRequest<{ ok: boolean; token?: string; user?: UserAccount }>(
         '/api/account/password',
         { method: 'PUT', body: JSON.stringify({ oldPassword, newPassword, confirmPassword }) },
         userToken,
@@ -1210,6 +1215,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!res.ok) {
         showToast(res.data.error || 'Could not change password', 'err');
         return false;
+      }
+      if (res.data.token) {
+        setUserToken(res.data.token);
       }
       if (res.data.user) {
         setUserState((prev) => (prev ? { ...prev, user: res.data.user! } : prev));
@@ -1656,6 +1664,44 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [userToken, showToast],
   );
 
+  const createOxaPayCryptoInvoice = useCallback(
+    async (amount: number): Promise<OxaPayInvoiceSession | null> => {
+      if (!userToken) return null;
+      const res = await apiRequest<{
+        deposit: { id: number; oxapayStatus?: string };
+        trackId: string;
+        paymentUrl: string;
+        amountUsd: number;
+        amountInr: number;
+        rate: number;
+        state: PublicStoreState;
+      }>(
+        '/api/payments/oxapay/invoice',
+        {
+          method: 'POST',
+          body: JSON.stringify({ amount }),
+        },
+        userToken,
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Could not create Crypto payment invoice', 'err');
+        return null;
+      }
+      setUserState(res.data.state);
+      showToast('Crypto payment invoice created — complete payment to auto-credit your wallet');
+      return {
+        depositId: res.data.deposit.id,
+        trackId: res.data.trackId,
+        paymentUrl: res.data.paymentUrl,
+        amountUsd: res.data.amountUsd,
+        amountInr: res.data.amountInr,
+        rate: res.data.rate,
+        status: res.data.deposit.oxapayStatus || 'waiting',
+      };
+    },
+    [userToken, showToast],
+  );
+
   const verifyDepositViaImap = useCallback(
     async (depositId: number, silent = false): Promise<boolean> => {
       if (!userToken) return false;
@@ -2076,12 +2122,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         bharatpeCookie?: string;
         clearBharatpeCookie?: boolean;
         bharatpeProxyUrl?: string;
+        oxapayMerchantKey?: string;
+        clearOxapayMerchantKey?: boolean;
       },
       label: string,
     ) => {
       await adminMutate('/api/admin/payments', 'PUT', patch, `${label} settings saved`);
     },
     [adminMutate],
+  );
+
+  const testOxaPaySettings = useCallback(
+    async (draft?: { merchantKey?: string }) => {
+      if (!adminToken) return;
+      const res = await apiRequest<{ ok: boolean; detail: string }>(
+        '/api/admin/oxapay/test',
+        { method: 'POST', body: JSON.stringify(draft || {}) },
+        adminToken,
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'OxaPay API test failed', 'err');
+        return;
+      }
+      showToast(res.data.detail);
+    },
+    [adminToken, showToast],
   );
 
   const testBharatpeSettings = useCallback(
@@ -2873,6 +2938,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     buyDigitalProduct,
     placeSmmOrder,
     submitDeposit,
+    createOxaPayCryptoInvoice,
     verifyDepositViaImap,
     redeemGiftCode,
     createSupportTicket,
@@ -2911,6 +2977,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     toggleRedeemCode,
     removeRedeemCode,
     savePaymentSettings,
+    testOxaPaySettings,
     testBharatpeSettings,
     syncBharatpeDeposits,
     saveImapSettings,

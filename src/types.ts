@@ -115,8 +115,22 @@ export interface DepositRecord {
   status: 'pending' | 'success' | 'rejected';
   date: string;
   isRedeem?: boolean;
-  verifiedBy?: 'admin' | 'imap' | 'bharatpe';
+  verifiedBy?: 'admin' | 'imap' | 'bharatpe' | 'oxapay';
   screenshot?: string;
+  oxapayTrackId?: string;
+  oxapayPaymentUrl?: string;
+  oxapayUsdAmount?: number;
+  oxapayStatus?: string;
+}
+
+export interface OxaPayInvoiceSession {
+  depositId: number;
+  trackId: string;
+  paymentUrl: string;
+  amountUsd: number;
+  amountInr: number;
+  rate: number;
+  status: string;
 }
 
 export type TgAccountCategory = 'all' | 'pushing' | 'premium' | 'autoreg';
@@ -293,6 +307,17 @@ export interface PaymentSettings {
   usdtQr?: string;
   usdtMin: number;
   usdtMax: number;
+  oxapayEnabled?: boolean;
+  oxapayConfigured?: boolean;
+  oxapayKeyConfigured?: boolean;
+  oxapayKeyMask?: string;
+  oxapayKeyFromEnv?: boolean;
+  oxapayMin?: number;
+  oxapayMax?: number;
+  oxapayLifetime?: number;
+  oxapayFeePaidByPayer?: boolean;
+  oxapayUnderPaidCoverage?: number;
+  oxapaySandbox?: boolean;
 }
 
 export interface ImapSettingsView {
@@ -531,6 +556,7 @@ export interface PublicStoreState {
   userApiKeys?: UserApiKeyRecord[];
   imapAutoVerifyEnabled?: boolean;
   bharatpeAutoVerifyEnabled?: boolean;
+  oxapayAutoVerifyEnabled?: boolean;
   broadcasts?: BroadcastEntry[];
   serverStatus: {
     no: 1 | 2 | 3;

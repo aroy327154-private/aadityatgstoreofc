@@ -30,6 +30,7 @@ export interface ServerUser {
   resellerExpires?: string | null;
   resellerGrantedBy?: 'purchase' | 'admin' | null;
   serviceDiscounts?: ServerUserServiceDiscounts;
+  tokenVersion?: number;
 }
 
 export interface ServerOrder {
@@ -68,11 +69,15 @@ export interface ServerDeposit {
   status: 'pending' | 'success' | 'rejected';
   date: string;
   isRedeem?: boolean;
-  verifiedBy?: 'admin' | 'imap' | 'bharatpe';
+  verifiedBy?: 'admin' | 'imap' | 'bharatpe' | 'oxapay';
   screenshot?: string;
   matchedEmailUid?: number;
   matchedEmailMessageId?: string;
   matchedBharatpeTxId?: string;
+  oxapayTrackId?: string;
+  oxapayPaymentUrl?: string;
+  oxapayUsdAmount?: number;
+  oxapayStatus?: string;
 }
 
 export interface ServerStockItem {
@@ -140,6 +145,7 @@ export interface ServerSubAdmin {
   p_stats: boolean;
   p_bal: boolean;
   p_settings: boolean;
+  tokenVersion?: number;
 }
 
 export type ServerProviderCurrency = 'auto' | 'USD' | 'RUB' | 'INR' | 'EUR';
@@ -199,6 +205,14 @@ export interface ServerPaymentSettings {
   usdtQr: string;
   usdtMin: number;
   usdtMax: number;
+  oxapayEnabled: boolean;
+  oxapayMerchantKey: string;
+  oxapayMin: number;
+  oxapayMax: number;
+  oxapayLifetime: number;
+  oxapayFeePaidByPayer: boolean;
+  oxapayUnderPaidCoverage: number;
+  oxapaySandbox: boolean;
 }
 
 export interface ServerImapSettings {
@@ -485,6 +499,14 @@ const INITIAL_DB: PersistedDb = {
     usdtQr: '',
     usdtMin: 100,
     usdtMax: 500000,
+    oxapayEnabled: Boolean(process.env.OXAPAY_MERCHANT_API_KEY),
+    oxapayMerchantKey: '',
+    oxapayMin: 100,
+    oxapayMax: 500000,
+    oxapayLifetime: 60,
+    oxapayFeePaidByPayer: true,
+    oxapayUnderPaidCoverage: 2.5,
+    oxapaySandbox: false,
   },
   imap: {
     enabled: false,
@@ -668,11 +690,16 @@ export function getDb(): PersistedDb {
 
 export function saveDb(): void {
   if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
   }
   const tmpFile = `${DB_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
+  fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpFile, DB_FILE);
+  try {
+    fs.chmodSync(DB_FILE, 0o600);
+  } catch {
+    // Ignore chmod error on platforms without POSIX mode support
+  }
 }
 
 function isIsoDateActive(isoDate: string | null | undefined): boolean {
@@ -816,18 +843,31 @@ export function sanitizeDepositForUser(d: ServerDeposit) {
 }
 
 function sanitizePaymentsForUser(p: ServerPaymentSettings) {
-  const { bharatpeToken: _t, bharatpeCookie: _c, bharatpeProxyUrl: _u, ...rest } = p;
-  return rest;
+  const {
+    bharatpeToken: _t,
+    bharatpeCookie: _c,
+    bharatpeProxyUrl: _u,
+    oxapayMerchantKey: _ok,
+    ...rest
+  } = p;
+  return {
+    ...rest,
+    oxapayConfigured: Boolean((p.oxapayMerchantKey || '').trim() || (process.env.OXAPAY_MERCHANT_API_KEY || '').trim()),
+  };
 }
 
 function sanitizePaymentsForAdmin(p: ServerPaymentSettings) {
-  const { bharatpeToken, bharatpeCookie, ...rest } = p;
+  const { bharatpeToken, bharatpeCookie, oxapayMerchantKey, ...rest } = p;
+  const effectiveOxaKey = (oxapayMerchantKey || '').trim() || (process.env.OXAPAY_MERCHANT_API_KEY || '').trim();
   return {
     ...rest,
     bharatpeTokenConfigured: Boolean(bharatpeToken),
     bharatpeTokenMask: maskSecret(bharatpeToken || ''),
     bharatpeCookieConfigured: Boolean(bharatpeCookie),
     bharatpeCookieMask: maskSecret(bharatpeCookie || ''),
+    oxapayKeyConfigured: Boolean(effectiveOxaKey),
+    oxapayKeyMask: maskSecret(effectiveOxaKey),
+    oxapayKeyFromEnv: Boolean(!(oxapayMerchantKey || '').trim() && (process.env.OXAPAY_MERCHANT_API_KEY || '').trim()),
   };
 }
 
@@ -976,6 +1016,10 @@ export function getPublicUserPayload(user: ServerUser) {
         db.payments.bharatpeAutoVerify &&
         db.payments.bharatpeMid.trim() &&
         db.payments.bharatpeToken.trim(),
+    ),
+    oxapayAutoVerifyEnabled: Boolean(
+      db.payments.oxapayEnabled &&
+        ((db.payments.oxapayMerchantKey || '').trim() || (process.env.OXAPAY_MERCHANT_API_KEY || '').trim()),
     ),
     broadcasts: db.broadcasts.slice(0, 3),
     serverStatus: db.servers.map((s) => {
@@ -1263,6 +1307,12 @@ export function restoreDbFromBackup(
       return { ok: false, error: `Invalid SMTP host in backup: ${smtpHostCheck.error}` };
     }
   }
+  if (typeof rawEmailOtp.webhookUrl === 'string' && rawEmailOtp.webhookUrl.trim()) {
+    const hookCheck = validateExternalApiUrl(rawEmailOtp.webhookUrl.trim());
+    if (!hookCheck.ok || hookCheck.url.protocol !== 'https:') {
+      return { ok: false, error: 'Invalid HTTPS Gmail Relay URL in backup' };
+    }
+  }
 
   const rawPrimary = isPlainRecord(candidate.primaryAdmin) ? candidate.primaryAdmin : null;
   const restoredPrimary =
@@ -1280,9 +1330,27 @@ export function restoreDbFromBackup(
   const rawPayments = isPlainRecord(candidate.payments)
     ? (candidate.payments as Partial<ServerPaymentSettings>)
     : {};
+  if (typeof rawPayments.bharatpeProxyUrl === 'string' && rawPayments.bharatpeProxyUrl.trim()) {
+    const proxyCheck = validateExternalApiUrl(rawPayments.bharatpeProxyUrl.trim());
+    if (!proxyCheck.ok) {
+      return { ok: false, error: `Invalid BharatPe proxy URL in backup: ${proxyCheck.error}` };
+    }
+  }
   const rawSettings = isPlainRecord(candidate.settings)
     ? (candidate.settings as Partial<ServerStoreSettings>)
     : {};
+  if (typeof rawSettings.support === 'string' && rawSettings.support.trim()) {
+    const supCheck = validateExternalApiUrl(rawSettings.support.trim());
+    if (!supCheck.ok) {
+      return { ok: false, error: `Invalid support URL in backup: ${supCheck.error}` };
+    }
+  }
+  if (typeof rawSettings.supportCh === 'string' && rawSettings.supportCh.trim()) {
+    const chCheck = validateExternalApiUrl(rawSettings.supportCh.trim());
+    if (!chCheck.ok) {
+      return { ok: false, error: `Invalid support channel URL in backup: ${chCheck.error}` };
+    }
+  }
 
   // Cleanly re-serialize via JSON round-trip to strip any unexpected prototype keys
   const nextDb: PersistedDb = JSON.parse(
@@ -1316,6 +1384,10 @@ export function restoreDbFromBackup(
           typeof rawPayments.bharatpeCookie === 'string' && rawPayments.bharatpeCookie.trim()
             ? rawPayments.bharatpeCookie.trim()
             : db.payments.bharatpeCookie,
+        oxapayMerchantKey:
+          typeof rawPayments.oxapayMerchantKey === 'string' && rawPayments.oxapayMerchantKey.trim()
+            ? rawPayments.oxapayMerchantKey.trim()
+            : db.payments.oxapayMerchantKey || '',
       },
       imap: { ...defaults.imap, ...rawImap },
       githubBackup: {
