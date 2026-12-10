@@ -32,9 +32,207 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../store/StoreContext';
 import { formatMoney, formatMoneyCompact } from '../../lib/format';
-import { OxaPayInvoiceSession, SupportTicket, TicketMessage } from '../../types';
+import { DepositRecord, OxaPayInvoiceSession, PaymentSettings, SupportTicket, TicketMessage } from '../../types';
 import { LiveAmbientBackdrop } from './LiveAmbientBackdrop';
-import { isSafeExternalHref, safeExternalHref } from '../../utils/safeUrl';
+import { buildSafeUpiPayHref, isSafeExternalHref, safeExternalHref } from '../../utils/safeUrl';
+
+interface DepositHistoryCardProps {
+  deposit: DepositRecord;
+  payments?: PaymentSettings;
+  depositUsdRate: number;
+  checkingId: number | null;
+  onCheckNow: (depositId: number) => void;
+  onCopy: (val: string, label: string) => void;
+}
+
+const DepositHistoryCard: React.FC<DepositHistoryCardProps> = ({
+  deposit,
+  payments,
+  depositUsdRate,
+  checkingId,
+  onCheckNow,
+  onCopy,
+}) => {
+  const mLower = deposit.method.toLowerCase();
+  const isCrypto = Boolean(deposit.oxapayTrackId) || mLower === 'crypto' || mLower.includes('oxapay');
+  const isUsdt = mLower.includes('usdt');
+  const isFampay = mLower.includes('fampay');
+  const isBharatpe = mLower.includes('bharatpe');
+  const isUpiManual = !isCrypto && !isUsdt && !isFampay && !isBharatpe && !deposit.isRedeem;
+  const isPending = deposit.status === 'pending' && !deposit.isRedeem;
+  const isChecking = checkingId === deposit.id;
+
+  const usdAmount =
+    typeof deposit.oxapayUsdAmount === 'number' && deposit.oxapayUsdAmount > 0
+      ? deposit.oxapayUsdAmount
+      : Number((deposit.amount / Math.max(1, depositUsdRate)).toFixed(2));
+
+  const cryptoPayUrl =
+    isPending && deposit.oxapayPaymentUrl && isSafeExternalHref(deposit.oxapayPaymentUrl)
+      ? safeExternalHref(deposit.oxapayPaymentUrl)
+      : null;
+
+  const upiPayHref = isPending
+    ? isFampay
+      ? buildSafeUpiPayHref(payments?.fampayUpi, payments?.fampayName || 'AadityaTg.Store', deposit.amount)
+      : isBharatpe
+        ? buildSafeUpiPayHref(payments?.bharatpeUpi, 'AadityaTg.Store', deposit.amount)
+        : isUpiManual
+          ? buildSafeUpiPayHref(payments?.manualUpi, payments?.manualName || 'AadityaTg.Store', deposit.amount)
+          : null
+    : null;
+
+  const canCheckNow = isPending && (isCrypto || isFampay || isBharatpe);
+  const MethodIcon = deposit.isRedeem
+    ? Gift
+    : isCrypto
+      ? Coins
+      : isFampay
+        ? Zap
+        : isBharatpe
+          ? Smartphone
+          : isUsdt
+            ? CreditCard
+            : WalletIcon;
+
+  return (
+    <div className="rounded-2xl border border-slate-200/90 dark:border-white/15 bg-white/85 dark:bg-white/[0.04] p-4 shadow-2xs space-y-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-slate-900/5 dark:bg-white/10 text-slate-800 dark:text-white flex items-center justify-center shrink-0">
+            <MethodIcon className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+              {deposit.method}
+            </div>
+            <div className="text-[11px] font-mono text-slate-500 dark:text-zinc-400 mt-0.5">
+              {deposit.date}
+              {deposit.screenshot ? ' · Proof attached' : ''}
+            </div>
+          </div>
+        </div>
+
+        <span
+          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold uppercase tracking-wide shrink-0 ${
+            deposit.status === 'success'
+              ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+              : deposit.status === 'rejected'
+                ? 'bg-red-100 dark:bg-red-500/20 text-red-700 dark:text-red-300'
+                : 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+          }`}
+        >
+          {deposit.status === 'success'
+            ? 'Paid & Credited'
+            : deposit.status === 'rejected'
+              ? 'Rejected'
+              : 'Pending'}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2.5 rounded-xl bg-slate-50/90 dark:bg-black/40 border border-slate-200/75 dark:border-white/10 p-3 text-xs">
+        <div>
+          <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+            {isCrypto || isUsdt ? 'Amount (INR / USD)' : 'Deposit Amount'}
+          </div>
+          <div className="font-mono font-bold text-sm text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums">
+            +{formatMoney(deposit.amount)}
+          </div>
+          {(isCrypto || isUsdt) && (
+            <div className="font-mono text-[11px] font-semibold text-slate-600 dark:text-zinc-300 tabular-nums">
+              {isUsdt ? `${usdAmount.toFixed(2)} USDT` : `$${usdAmount.toFixed(2)} USD`}
+            </div>
+          )}
+        </div>
+
+        <div className="text-right min-w-0">
+          <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+            {isCrypto ? 'Track ID' : deposit.isRedeem ? 'Code' : 'UTR / Ref ID'}
+          </div>
+          {deposit.utr || deposit.oxapayTrackId ? (
+            <button
+              type="button"
+              onClick={() => onCopy(deposit.oxapayTrackId || deposit.utr, isCrypto ? 'Track ID' : 'UTR')}
+              className="mt-0.5 max-w-full font-mono text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-end gap-1 hover:text-emerald-600 cursor-pointer"
+            >
+              <span className="truncate max-w-[130px]">{deposit.oxapayTrackId || deposit.utr}</span>
+              <Copy className="w-3 h-3 text-slate-400 shrink-0" />
+            </button>
+          ) : (
+            <div className="mt-0.5 font-mono text-xs text-slate-400">—</div>
+          )}
+          {isPending && deposit.oxapayStatus && (
+            <div className="text-[10px] font-mono text-amber-700 dark:text-amber-300 mt-0.5">
+              Gateway: {deposit.oxapayStatus}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {isPending && cryptoPayUrl && (
+        <div className="flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-slate-100/80 dark:bg-white/5 border border-slate-200/80 dark:border-white/10">
+          <div className="min-w-0 flex-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+              Payment Link
+            </div>
+            <a
+              href={cryptoPayUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline truncate"
+            >
+              {cryptoPayUrl}
+            </a>
+          </div>
+          <button
+            type="button"
+            onClick={() => onCopy(cryptoPayUrl, 'Payment Link')}
+            className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-white/10 border border-slate-200 dark:border-white/15 hover:bg-slate-50 dark:hover:bg-white/15 text-slate-700 dark:text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+          >
+            <Copy className="w-3 h-3" />
+            Copy
+          </button>
+        </div>
+      )}
+
+      {isPending && (cryptoPayUrl || upiPayHref || canCheckNow) && (
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          {cryptoPayUrl && (
+            <a
+              href={cryptoPayUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex-1 min-w-[130px] min-h-[40px] px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-sm transition-all"
+            >
+              <span>Pay Now</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+          {!cryptoPayUrl && upiPayHref && (
+            <a
+              href={upiPayHref}
+              className="flex-1 min-w-[130px] min-h-[40px] px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-sm transition-all"
+            >
+              <span>{isFampay ? 'Pay Now (FamPay)' : 'Pay Now (UPI)'}</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+          {canCheckNow && (
+            <button
+              type="button"
+              disabled={isChecking}
+              onClick={() => onCheckNow(deposit.id)}
+              className="flex-1 min-w-[140px] min-h-[40px] px-3.5 py-2 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50/90 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 disabled:opacity-60 text-emerald-900 dark:text-emerald-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
+              <span>{isChecking ? 'Checking…' : 'I Have Paid · Check Now'}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const DepositView: React.FC = () => {
   const {
@@ -55,8 +253,8 @@ export const DepositView: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [generatedQr, setGeneratedQr] = useState<string>('');
   const [cryptoInvoice, setCryptoInvoice] = useState<OxaPayInvoiceSession | null>(null);
-  const [cryptoQr, setCryptoQr] = useState<string>('');
   const [checkingCrypto, setCheckingCrypto] = useState(false);
+  const [checkingHistoryId, setCheckingHistoryId] = useState<number | null>(null);
   const shotInputRef = useRef<HTMLInputElement | null>(null);
 
   const p = userState?.payments;
@@ -195,30 +393,6 @@ export const DepositView: React.FC = () => {
     return (userState?.deposits || []).find((d) => d.id === cryptoInvoice.depositId) || null;
   }, [userState?.deposits, cryptoInvoice]);
 
-  useEffect(() => {
-    let active = true;
-    if (!cryptoInvoice?.paymentUrl) {
-      setCryptoQr('');
-      return () => {
-        active = false;
-      };
-    }
-    QRCode.toDataURL(cryptoInvoice.paymentUrl, {
-      width: 240,
-      margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' },
-    })
-      .then((url) => {
-        if (active) setCryptoQr(url);
-      })
-      .catch(() => {
-        if (active) setCryptoQr('');
-      });
-    return () => {
-      active = false;
-    };
-  }, [cryptoInvoice?.paymentUrl]);
-
   // Automatic 6-second polling while a Crypto invoice is open and still pending
   useEffect(() => {
     if (!cryptoInvoice) return;
@@ -325,6 +499,33 @@ export const DepositView: React.FC = () => {
   }, [activeMethod]);
 
   const activeQrSrc = activeMethod?.customQr || generatedQr;
+  const activeUpiPayHref = useMemo(() => {
+    if (!activeMethod || computedInrAmount <= 0) return null;
+    if (activeMethod.id === 'fampay') {
+      return buildSafeUpiPayHref(p?.fampayUpi, p?.fampayName || 'AadityaTg.Store', computedInrAmount);
+    }
+    if (activeMethod.id === 'upi') {
+      return buildSafeUpiPayHref(p?.manualUpi, p?.manualName || 'AadityaTg.Store', computedInrAmount);
+    }
+    if (activeMethod.id === 'bharatpe') {
+      return buildSafeUpiPayHref(p?.bharatpeUpi, 'AadityaTg.Store', computedInrAmount);
+    }
+    return null;
+  }, [activeMethod, p, computedInrAmount]);
+
+  const recentDeposits = useMemo(
+    () => (userState?.deposits || []).filter((d) => !d.isRedeem).slice(0, 8),
+    [userState?.deposits],
+  );
+
+  const handleCheckHistoryDeposit = async (depositId: number) => {
+    setCheckingHistoryId(depositId);
+    try {
+      await verifyDepositViaImap(depositId, false);
+    } finally {
+      setCheckingHistoryId(null);
+    }
+  };
 
   const copyDetail = (val: string, label: string) => {
     if (!val) return;
@@ -615,12 +816,14 @@ export const DepositView: React.FC = () => {
 
                 <div className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
                   <div className="flex flex-col gap-0.5">
-                    <span className="text-slate-500 dark:text-zinc-400">Amount to Pay</span>
+                    <span className="text-slate-500 dark:text-zinc-400">
+                      {isUsdMethod ? 'Amount to Pay (USD & INR)' : 'Amount to Pay'}
+                    </span>
                     <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                       {activeMethod.id === 'crypto'
-                        ? `$${computedUsdAmount.toFixed(2)} USD`
+                        ? `$${computedUsdAmount.toFixed(2)} USD (${formatMoney(computedInrAmount)})`
                         : activeMethod.id === 'usdt'
-                          ? `${computedUsdAmount.toFixed(2)} USDT`
+                          ? `${computedUsdAmount.toFixed(2)} USDT (${formatMoney(computedInrAmount)})`
                           : formatMoney(computedInrAmount)}
                     </span>
                   </div>
@@ -692,7 +895,10 @@ export const DepositView: React.FC = () => {
                           Crypto Invoice Ready · $1 = ₹{cryptoInvoice.rate}
                         </div>
                         <div className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-                          Pay ${cryptoInvoice.amountUsd.toFixed(2)} USD → Receive {formatMoney(cryptoInvoice.amountInr)}
+                          Amount to Pay: ${cryptoInvoice.amountUsd.toFixed(2)} USD ({formatMoney(cryptoInvoice.amountInr)})
+                        </div>
+                        <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums">
+                          Wallet Credit: {formatMoney(cryptoInvoice.amountInr)}
                         </div>
                       </div>
                       <span
@@ -728,20 +934,29 @@ export const DepositView: React.FC = () => {
                       </div>
                     ) : (
                       <>
-                        {cryptoQr && (
-                          <div className="flex flex-col items-center gap-2">
-                            <div className="bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs">
-                              <img
-                                src={cryptoQr}
-                                alt="Crypto Payment QR"
-                                className="w-40 h-40 object-contain"
-                              />
-                            </div>
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                              Scan QR or click the button below to pay with Crypto
+                        <div className="rounded-xl bg-slate-100/85 dark:bg-white/5 border border-slate-200/80 dark:border-white/10 p-3 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-zinc-400">
+                              Payment Link
                             </span>
+                            <button
+                              type="button"
+                              onClick={() => copyDetail(cryptoInvoice.paymentUrl, 'Payment Link')}
+                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-white/10 border border-slate-200 dark:border-white/15 hover:bg-slate-50 dark:hover:bg-white/15 text-slate-700 dark:text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copy Link
+                            </button>
                           </div>
-                        )}
+                          <a
+                            href={safeExternalHref(cryptoInvoice.paymentUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline break-all"
+                          >
+                            {cryptoInvoice.paymentUrl}
+                          </a>
+                        </div>
 
                         <div className="flex items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-slate-100/80 dark:bg-white/5 border border-slate-200/80 dark:border-white/10">
                           <span className="text-slate-500 dark:text-slate-400">Track ID</span>
@@ -762,7 +977,7 @@ export const DepositView: React.FC = () => {
                             rel="noopener noreferrer"
                             className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 shadow-md transition-all"
                           >
-                            <span>Pay with Crypto</span>
+                            <span>Pay Now</span>
                             <ExternalLink className="w-4 h-4" />
                           </a>
                           <button
@@ -773,10 +988,10 @@ export const DepositView: React.FC = () => {
                               await verifyDepositViaImap(cryptoInvoice.depositId, false);
                               setCheckingCrypto(false);
                             }}
-                            className="min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 dark:border-white/15 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-slate-800 dark:text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-emerald-900 dark:text-emerald-200 font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
                           >
                             <RefreshCw className={`w-3.5 h-3.5 ${checkingCrypto ? 'animate-spin' : ''}`} />
-                            {checkingCrypto ? 'Checking…' : 'Check Status'}
+                            {checkingCrypto ? 'Checking Payment…' : 'I Have Paid · Check Now'}
                           </button>
                         </div>
 
@@ -912,6 +1127,21 @@ export const DepositView: React.FC = () => {
                       </div>
                     </>
                   )}
+                  {activeUpiPayHref && (
+                    <div className="pt-2 border-t border-slate-200/70 dark:border-white/10">
+                      <a
+                        href={activeUpiPayHref}
+                        className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-sm transition-all"
+                      >
+                        <span>
+                          {activeMethod?.id === 'fampay'
+                            ? `Pay Now (${formatMoney(computedInrAmount)} via FamPay / UPI)`
+                            : `Pay Now (${formatMoney(computedInrAmount)} via UPI App)`}
+                        </span>
+                        <ExternalLink className="w-4 h-4" />
+                      </a>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1013,22 +1243,69 @@ export const DepositView: React.FC = () => {
                   </div>
                 ) : null}
 
-                <button
-                  type="submit"
-                  disabled={submitting || compressingShot}
-                  className="w-full min-h-[48px] py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 text-white font-semibold text-sm shadow-[0_12px_24px_-8px_rgba(5,150,105,0.55)] transition-all active:scale-[0.98] cursor-pointer"
-                >
-                  {submitting
-                    ? isSelectedAutoMethod
-                      ? 'Verifying Payment…'
-                      : 'Submitting…'
-                    : isSelectedAutoMethod
-                      ? 'Submit & Verify Payment'
-                      : 'Submit for Admin Verification'}
-                </button>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  {activeUpiPayHref && (
+                    <a
+                      href={activeUpiPayHref}
+                      className="sm:w-auto min-h-[48px] px-5 py-3 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-emerald-900 dark:text-emerald-200 font-semibold text-sm inline-flex items-center justify-center gap-1.5 transition-all"
+                    >
+                      <span>Pay Now</span>
+                      <ExternalLink className="w-4 h-4" />
+                    </a>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={submitting || compressingShot}
+                    className="flex-1 min-h-[48px] py-3 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-60 text-white font-semibold text-sm shadow-[0_12px_24px_-8px_rgba(5,150,105,0.55)] transition-all active:scale-[0.98] inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {submitting
+                      ? isSelectedAutoMethod
+                        ? 'Checking Payment…'
+                        : 'Submitting…'
+                      : isSelectedAutoMethod
+                        ? 'I Have Paid · Check Now'
+                        : 'I Have Paid · Submit Proof'}
+                  </button>
+                </div>
               </>
             )}
           </form>
+        </div>
+      )}
+
+      {recentDeposits.length > 0 && (
+        <div className="space-y-3 pt-2">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                Deposit History
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                Track amount, resume payment, or click Check Now for pending deposits
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigateStore('wallet')}
+              className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+            >
+              View All
+            </button>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3.5">
+            {recentDeposits.map((dep) => (
+              <DepositHistoryCard
+                key={dep.id}
+                deposit={dep}
+                payments={p}
+                depositUsdRate={depositUsdRate}
+                checkingId={checkingHistoryId}
+                onCheckNow={(id) => void handleCheckHistoryDeposit(id)}
+                onCopy={copyDetail}
+              />
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -1036,8 +1313,10 @@ export const DepositView: React.FC = () => {
 };
 
 export const WalletView: React.FC = () => {
-  const { currentUser, userState, navigateStore, verifyDepositViaImap } = useStore();
+  const { currentUser, userState, navigateStore, verifyDepositViaImap, showToast } = useStore();
   const [filter, setFilter] = useState<'all' | 'recharge' | 'purchase' | 'redeem'>('all');
+  const [checkingDepositId, setCheckingDepositId] = useState<number | null>(null);
+  const depositUsdRate = Math.max(1, Number(userState?.payments?.depositUsdRate) || 100);
 
   const isMethodAutoVerifiable = (methodName: string): boolean => {
     const m = methodName.toLowerCase();
@@ -1079,14 +1358,25 @@ export const WalletView: React.FC = () => {
     };
   }, [pendingAutoDeposits, verifyDepositViaImap]);
 
+  const handleCheckDeposit = async (depositId: number) => {
+    setCheckingDepositId(depositId);
+    try {
+      await verifyDepositViaImap(depositId, false);
+    } finally {
+      setCheckingDepositId(null);
+    }
+  };
+
+  const copyRef = (val: string, label: string) => {
+    if (!val) return;
+    navigator.clipboard?.writeText(val);
+    showToast(`${label} copied`);
+  };
+
   const items = useMemo(() => {
     const rows: {
       id: string;
-      depositId?: number;
-      isRedeem?: boolean;
-      canAutoVerify?: boolean;
-      hasScreenshot?: boolean;
-      paymentUrl?: string;
+      deposit?: DepositRecord;
       kind: 'recharge' | 'purchase' | 'redeem';
       label: string;
       amount: number;
@@ -1097,14 +1387,7 @@ export const WalletView: React.FC = () => {
     (userState?.deposits || []).forEach((d) => {
       rows.push({
         id: `dep-${d.id}`,
-        depositId: d.id,
-        isRedeem: d.isRedeem,
-        canAutoVerify: !d.isRedeem && isMethodAutoVerifiable(d.method),
-        hasScreenshot: Boolean(d.screenshot),
-        paymentUrl:
-          d.status === 'pending' && d.oxapayPaymentUrl && /^https:\/\//i.test(d.oxapayPaymentUrl)
-            ? d.oxapayPaymentUrl
-            : undefined,
+        deposit: d,
         kind: d.isRedeem ? 'redeem' : 'recharge',
         label: d.method,
         amount: d.amount,
@@ -1126,14 +1409,7 @@ export const WalletView: React.FC = () => {
 
     rows.sort((a, b) => b.date.localeCompare(a.date));
     return filter === 'all' ? rows : rows.filter((r) => r.kind === filter);
-  }, [
-    userState?.deposits,
-    userState?.orders,
-    userState?.imapAutoVerifyEnabled,
-    userState?.bharatpeAutoVerifyEnabled,
-    userState?.oxapayAutoVerifyEnabled,
-    filter,
-  ]);
+  }, [userState?.deposits, userState?.orders, filter]);
 
   return (
     <div className="space-y-6">
@@ -1223,49 +1499,52 @@ export const WalletView: React.FC = () => {
           ))}
         </div>
 
-        <div className="glass-card rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-slate-700/75">
-          {items.length === 0 ? (
-            <div className="px-6 py-12 text-center text-sm text-slate-500 dark:text-slate-400">No transactions yet</div>
-          ) : (
-            items.map((item) => (
-              <div key={item.id} className="px-5 py-4 flex items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">{item.label}</div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
-                    {item.date} · {item.status}
-                    {item.hasScreenshot ? ' · Proof attached' : ''}
-                    {item.kind === 'recharge' && !item.isRedeem && item.status === 'pending'
-                      ? item.canAutoVerify
-                        ? ' · Auto-verifying…'
-                        : ' · Under admin review'
-                      : ''}
+        {items.length === 0 ? (
+          <div className="glass-card rounded-2xl px-6 py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+            No transactions yet
+          </div>
+        ) : (
+          <div className="grid sm:grid-cols-2 gap-3.5">
+            {items.map((item) =>
+              item.deposit ? (
+                <DepositHistoryCard
+                  key={item.id}
+                  deposit={item.deposit}
+                  payments={userState?.payments}
+                  depositUsdRate={depositUsdRate}
+                  checkingId={checkingDepositId}
+                  onCheckNow={(id) => void handleCheckDeposit(id)}
+                  onCopy={copyRef}
+                />
+              ) : (
+                <div
+                  key={item.id}
+                  className="rounded-2xl border border-slate-200/90 dark:border-white/15 bg-white/85 dark:bg-white/[0.04] p-4 shadow-2xs flex flex-col justify-between gap-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                        {item.label}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-zinc-400 mt-0.5">
+                        {item.date}
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg text-[11px] font-bold uppercase tracking-wide bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-zinc-300 shrink-0">
+                      {item.status}
+                    </span>
+                  </div>
+                  <div className="rounded-xl bg-slate-50/90 dark:bg-black/40 border border-slate-200/75 dark:border-white/10 px-3 py-2.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-zinc-400">Purchase Amount</span>
+                    <span className="font-mono font-bold text-sm text-slate-900 dark:text-white tabular-nums">
+                      -{formatMoney(Math.abs(item.amount))}
+                    </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5 shrink-0">
-                  {isSafeExternalHref(item.paymentUrl) && (
-                    <a
-                      href={safeExternalHref(item.paymentUrl)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1"
-                    >
-                      Pay Now
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
-                  <div
-                    className={`font-mono font-bold text-sm tabular-nums ${
-                      item.amount > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-900 dark:text-slate-100'
-                    }`}
-                  >
-                    {item.amount > 0 ? '+' : '-'}
-                    {formatMoney(Math.abs(item.amount))}
-                  </div>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
+              ),
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

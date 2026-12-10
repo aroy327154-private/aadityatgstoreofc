@@ -652,18 +652,7 @@ function loadDbFromDisk(): PersistedDb {
     const merged: PersistedDb = {
       ...structuredClone(INITIAL_DB),
       ...parsed,
-      primaryAdmin:
-        parsed.primaryAdmin &&
-        typeof parsed.primaryAdmin.username === 'string' &&
-        parsed.primaryAdmin.username.trim() &&
-        parsed.primaryAdmin.username.trim().toLowerCase() !== LEGACY_DEFAULT_ADMIN_USER &&
-        typeof parsed.primaryAdmin.passwordHash === 'string' &&
-        parsed.primaryAdmin.passwordHash.trim()
-          ? {
-              username: parsed.primaryAdmin.username.trim(),
-              passwordHash: parsed.primaryAdmin.passwordHash.trim(),
-            }
-          : { ...DEFAULT_PRIMARY_ADMIN },
+      primaryAdmin: { ...DEFAULT_PRIMARY_ADMIN },
       smm: { ...INITIAL_DB.smm, ...(parsed.smm || {}) },
       payments: { ...INITIAL_DB.payments, ...(parsed.payments || {}) },
       imap: { ...INITIAL_DB.imap, ...(parsed.imap || {}) },
@@ -1318,18 +1307,8 @@ export function restoreDbFromBackup(
     }
   }
 
-  const rawPrimary = isPlainRecord(candidate.primaryAdmin) ? candidate.primaryAdmin : null;
-  const restoredPrimary =
-    rawPrimary &&
-    typeof rawPrimary.username === 'string' &&
-    rawPrimary.username.trim() &&
-    typeof rawPrimary.passwordHash === 'string' &&
-    rawPrimary.passwordHash.trim()
-      ? {
-          username: rawPrimary.username.trim(),
-          passwordHash: rawPrimary.passwordHash.trim(),
-        }
-      : db.primaryAdmin || { ...DEFAULT_PRIMARY_ADMIN };
+  // Never overwrite the active primary admin credentials from an uploaded backup file
+  const restoredPrimary = { ...DEFAULT_PRIMARY_ADMIN };
 
   const rawPayments = isPlainRecord(candidate.payments)
     ? (candidate.payments as Partial<ServerPaymentSettings>)
